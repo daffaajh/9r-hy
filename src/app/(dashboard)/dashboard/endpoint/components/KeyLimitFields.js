@@ -16,8 +16,9 @@ import { formatLimitAmount } from "@/shared/utils/keyLimits.js";
 const NO_LIMIT = "none";
 const MODE_OPTIONS = [
   { value: NO_LIMIT, label: "No limit" },
-  { value: "usd", label: "USD" },
+  { value: "requests", label: "Requests" },
   { value: "tokens", label: "Tokens" },
+  { value: "usd", label: "USD" },
 ];
 const RESET_OPTIONS = KEY_LIMIT_RESETS.map(({ value, label }) => ({ value, label }));
 const EXPIRY_OPTIONS = KEY_EXPIRY_PRESETS.map(({ value, label }) => ({ value, label }));
@@ -53,7 +54,9 @@ export function limitFormError(form) {
   if (form.mode !== NO_LIMIT) {
     const n = Number(form.amount);
     if (form.amount === "" || !Number.isFinite(n) || n <= 0) return "Enter a limit greater than 0.";
-    if (form.mode === "tokens" && !Number.isInteger(n)) return "Token limit must be a whole number.";
+    if ((form.mode === "tokens" || form.mode === "requests") && !Number.isInteger(n)) {
+      return `${form.mode === "requests" ? "Request" : "Token"} limit must be a whole number.`;
+    }
     if (n > KEY_LIMIT_MAX[form.mode]) return `Limit must be at most ${formatLimitAmount(form.mode, KEY_LIMIT_MAX[form.mode])}.`;
   }
   if (form.expiry === "custom") {
@@ -108,13 +111,19 @@ export default function KeyLimitFields({ value, onChange, idPrefix }) {
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Input
             id={`${idPrefix}-limit-amount`}
-            label={value.mode === "usd" ? "Amount (USD)" : "Amount (tokens)"}
+            label={
+              value.mode === "usd"
+                ? "Amount (USD)"
+                : value.mode === "requests"
+                  ? "Amount (requests)"
+                  : "Amount (tokens)"
+            }
             type="number"
             inputMode={value.mode === "usd" ? "decimal" : "numeric"}
             min="0"
-            step={value.mode === "usd" ? "0.01" : "1000"}
-            icon={value.mode === "usd" ? "attach_money" : "data_usage"}
-            placeholder={value.mode === "usd" ? "10.00" : "1000000"}
+            step={value.mode === "usd" ? "0.01" : value.mode === "requests" ? "10" : "1000"}
+            icon={value.mode === "usd" ? "attach_money" : value.mode === "requests" ? "bolt" : "data_usage"}
+            placeholder={value.mode === "usd" ? "10.00" : value.mode === "requests" ? "1000" : "1000000"}
             value={value.amount}
             onChange={(e) => set({ amount: e.target.value })}
           />

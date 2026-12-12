@@ -120,15 +120,33 @@ export async function getKeyAccessContext(request) {
 }
 
 // Resolve the allow list once per request: combo names, resolved model ids,
+// wildcard provider entries (`<provider>/*` or `provider:<provider>`),
 // and resolved provider ids (for provider-as-model kinds).
+function extractProviderWildcard(entry) {
+  const s = String(entry || "").trim();
+  if (s.endsWith("/*") && s.length > 2) return s.slice(0, -2).trim();
+  if (s.toLowerCase().startsWith("provider:") && s.length > 9) return s.slice(9).trim();
+  return null;
+}
+
 async function getAllowSets(ctx) {
   if (ctx._sets) return ctx._sets;
   const comboNames = new Set((await getCombos()).map((c) => lower(c.name)));
   const combos = new Set();
   const models = new Set();
   const providers = new Set();
+  const allowedProviders = new Set();
+  const exact = new Set();
   for (const entry of ctx.allow) {
     const key = lower(entry);
+    exact.add(key);
+    const wildcardProv = extractProviderWildcard(entry);
+    if (wildcardProv) {
+      allowedProviders.add(lower(wildcardProv));
+      allowedProviders.add(lower(resolveProviderId(wildcardProv)));
+      providers.add(lower(resolveProviderId(wildcardProv)));
+      continue;
+    }
     if (comboNames.has(key)) {
       combos.add(key);
       continue;
@@ -137,15 +155,17 @@ async function getAllowSets(ctx) {
     if (info?.provider && info.model) models.add(canonicalModel(info.provider, info.model));
     if (!entry.includes("/")) providers.add(lower(resolveProviderId(entry)));
   }
-  ctx._sets = { combos, models, providers };
+  ctx._sets = { combos, models, providers, allowedProviders, exact };
   return ctx._sets;
 }
 
 async function isModelStringAllowed(ctx, requested) {
   const sets = await getAllowSets(ctx);
+  if (sets.exact.has(lower(requested))) return true;
   const info = await getModelInfo(requested);
   // provider null ⇔ an existing combo with no members (routes nowhere).
   if (!info?.provider) return sets.combos.has(lower(requested));
+  if (sets.allowedProviders.has(lower(info.provider))) return true;
   return sets.models.has(canonicalModel(info.provider, info.model));
 }
 
@@ -185,6 +205,9 @@ export async function enforceKeyAccessResolved(ctx, requested, provider, model) 
   const label = requested || (provider ? `${provider}/${model ?? ""}` : "");
   if (!provider || !model) return keyAccessDeniedResponse(ctx, label);
   const sets = await getAllowSets(ctx);
+  if (sets.allowedProviders.has(lower(resolveProviderId(provider))) || sets.allowedProviders.has(lower(provider))) {
+    return null;
+  }
   return sets.models.has(canonicalModel(provider, model)) ? null : keyAccessDeniedResponse(ctx, label);
 }
 
@@ -221,19 +244,27 @@ export async function filterAdapterModels(ctx, augmented, original) {
   return out;
 }
 
-/** /v1/models: a restricted key sees only the combos and models it may call. */
+/** /v1/models: a restricted key sees only the combos, providers, and models it may call. */
 export async function filterModelsListForKey(ctx, list) {
   if (!ctx?.restricted || !Array.isArray(list)) return list;
   const sets = await getAllowSets(ctx);
   const out = [];
   for (const entry of list) {
     if (!entry?.id) continue;
+    if (sets.exact.has(lower(entry.id))) {
+      out.push(entry);
+      continue;
+    }
     if (entry.owned_by === KEY_ACCESS_COMBO_OWNER) {
       if (sets.combos.has(lower(entry.id))) out.push(entry);
       continue;
     }
     const info = await getModelInfo(entry.id);
     if (!info?.provider) continue;
+    if (sets.allowedProviders.has(lower(info.provider)) || (entry.owned_by && sets.allowedProviders.has(lower(entry.owned_by)))) {
+      out.push(entry);
+      continue;
+    }
     if (KEY_ACCESS_PROVIDER_AS_MODEL_KINDS.includes(entry.kind)) {
       if (sets.providers.has(lower(info.provider))) out.push(entry);
       continue;

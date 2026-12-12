@@ -28,6 +28,7 @@ export default function APIPageClient({ machineId }) {
   const [showAddModal, setShowAddModal] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyLimits, setNewKeyLimits] = useState(() => limitFormFromKey(null));
+  const [newKeyAccess, setNewKeyAccess] = useState({ restricted: false, allow: [] });
   const [createError, setCreateError] = useState("");
   const [createdKey, setCreatedKey] = useState(null);
   const [confirmState, setConfirmState] = useState(null);
@@ -36,6 +37,8 @@ export default function APIPageClient({ machineId }) {
   const [editNote, setEditNote] = useState("");
   const [editError, setEditError] = useState("");
   const [editLimits, setEditLimits] = useState(() => limitFormFromKey(null));
+  const [editAccess, setEditAccess] = useState({ restricted: false, allow: [] });
+  const [checkModelsModal, setCheckModelsModal] = useState(null);
 
   const [requireApiKey, setRequireApiKey] = useState(false);
   const [requireLogin, setRequireLogin] = useState(true);
@@ -629,6 +632,7 @@ export default function APIPageClient({ machineId }) {
     setShowAddModal(false);
     setNewKeyName("");
     setNewKeyLimits(limitFormFromKey(null));
+    setNewKeyAccess({ restricted: false, allow: [] });
     setCreateError("");
   };
 
@@ -641,7 +645,11 @@ export default function APIPageClient({ machineId }) {
       const res = await fetch("/api/keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newKeyName, ...limitPayloadFromForm(newKeyLimits) }),
+        body: JSON.stringify({
+          name: newKeyName,
+          ...limitPayloadFromForm(newKeyLimits),
+          access: newKeyAccess,
+        }),
       });
       const data = await res.json().catch(() => ({}));
 
@@ -720,10 +728,44 @@ export default function APIPageClient({ machineId }) {
     setEditName(key.name || "");
     setEditNote(key.note || "");
     setEditLimits(limitFormFromKey(key));
+    setEditAccess(key.access || { restricted: false, allow: [] });
     setEditError("");
   };
 
-  // Save the key's editable metadata (name + free-text note).
+  const handleCheckKeyModels = async (key) => {
+    setCheckModelsModal({ keyName: key.name, loading: true, models: [], error: null });
+    try {
+      const res = await fetch("/v1/models", {
+        headers: { Authorization: `Bearer ${key.key}` },
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCheckModelsModal({
+          keyName: key.name,
+          loading: false,
+          models: [],
+          error: data?.error?.message || `HTTP ${res.status}`,
+        });
+        return;
+      }
+      setCheckModelsModal({
+        keyName: key.name,
+        loading: false,
+        models: Array.isArray(data.data) ? data.data : [],
+        error: null,
+      });
+    } catch (err) {
+      setCheckModelsModal({
+        keyName: key.name,
+        loading: false,
+        models: [],
+        error: err.message || "Failed to fetch models",
+      });
+    }
+  };
+
+  // Save the key's editable metadata (name + free-text note + limits + access).
   const handleSaveKeyEdit = async () => {
     if (!editKey || !editName.trim()) return;
     const invalid = limitFormError(editLimits);
@@ -732,7 +774,12 @@ export default function APIPageClient({ machineId }) {
       const res = await fetch(`/api/keys/${editKey.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: editName.trim(), note: editNote.trim(), ...limitPayloadFromForm(editLimits) }),
+        body: JSON.stringify({
+          name: editName.trim(),
+          note: editNote.trim(),
+          ...limitPayloadFromForm(editLimits),
+          access: editAccess,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.key) {
@@ -1132,6 +1179,15 @@ export default function APIPageClient({ machineId }) {
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    aria-label={`Check allowed models for ${key.name}`}
+                    onClick={() => handleCheckKeyModels(key)}
+                    title="Check visible models (/v1/models)"
+                    className="flex size-8 items-center justify-center rounded-full text-text-muted opacity-100 transition-all hover:bg-black/5 hover:text-primary sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 dark:hover:bg-white/5"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">checklist</span>
+                  </button>
+                  <button
+                    type="button"
                     aria-label={`Edit API key ${key.name}`}
                     onClick={() => handleEditKey(key)}
                     title="Edit key"
@@ -1216,6 +1272,12 @@ export default function APIPageClient({ machineId }) {
             placeholder="Production Key"
           />
           <div className="border-t border-black/5 pt-4 dark:border-white/10">
+            <KeyAccessControls
+              apiKey={{ id: "new", name: newKeyName || "New Key", access: newKeyAccess }}
+              onChange={(acc) => { setNewKeyAccess(acc); setCreateError(""); }}
+            />
+          </div>
+          <div className="border-t border-black/5 pt-4 dark:border-white/10">
             <KeyLimitFields idPrefix="new-key" value={newKeyLimits} onChange={(v) => { setNewKeyLimits(v); setCreateError(""); }} />
           </div>
           {createError && <p className="text-xs text-red-500">{createError}</p>}
@@ -1259,6 +1321,12 @@ export default function APIPageClient({ machineId }) {
             <p className="text-xs text-text-muted">{editNote.length}/{API_KEY_NOTE_MAX_LENGTH}</p>
           </div>
           <div className="border-t border-black/5 pt-4 dark:border-white/10">
+            <KeyAccessControls
+              apiKey={{ id: editKey?.id || "edit", name: editName || editKey?.name, access: editAccess }}
+              onChange={(acc) => { setEditAccess(acc); setEditError(""); }}
+            />
+          </div>
+          <div className="border-t border-black/5 pt-4 dark:border-white/10">
             <KeyLimitFields idPrefix="edit-key" value={editLimits} onChange={(v) => { setEditLimits(v); setEditError(""); }} />
           </div>
           {editError && <p className="text-xs text-red-500">{editError}</p>}
@@ -1269,6 +1337,44 @@ export default function APIPageClient({ machineId }) {
             <Button onClick={() => setEditKey(null)} variant="ghost" fullWidth>
               Cancel
             </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Check Models Modal */}
+      <Modal
+        isOpen={!!checkModelsModal}
+        title={`Visible Models (/v1/models) — ${checkModelsModal?.keyName || ""}`}
+        onClose={() => setCheckModelsModal(null)}
+      >
+        <div className="flex flex-col gap-3">
+          {checkModelsModal?.loading ? (
+            <p className="py-6 text-center text-sm text-text-muted">Checking /v1/models with this API key...</p>
+          ) : checkModelsModal?.error ? (
+            <p className="text-sm text-red-500">Error: {checkModelsModal.error}</p>
+          ) : (
+            <>
+              <p className="text-xs text-text-muted">
+                Total models visible to this API key: <strong>{checkModelsModal?.models?.length || 0}</strong>
+              </p>
+              <div className="max-h-72 overflow-y-auto rounded-xl border border-black/10 p-2 dark:border-white/10">
+                {checkModelsModal?.models?.length ? (
+                  <div className="flex flex-col gap-1">
+                    {checkModelsModal.models.map((m) => (
+                      <div key={m.id} className="flex items-center justify-between rounded-lg px-2 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/5">
+                        <span className="font-mono text-text-main">{m.id}</span>
+                        <span className="text-text-muted">{m.owned_by || ""}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="py-4 text-center text-xs text-text-muted">No models visible for this API key.</p>
+                )}
+              </div>
+            </>
+          )}
+          <div className="flex justify-end">
+            <Button size="sm" onClick={() => setCheckModelsModal(null)}>Close</Button>
           </div>
         </div>
       </Modal>

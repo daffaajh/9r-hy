@@ -22,9 +22,10 @@ export function isKeyExpired(key, now = new Date()) {
   return !!key?.expiresAt && new Date(key.expiresAt) <= now;
 }
 
-/** Usage figure the limit is measured in, from { cost, tokens }. */
+/** Usage figure the limit is measured in, from { cost, tokens, requests }. */
 export function usageForLimit(limit, usage) {
   if (!limit) return 0;
+  if (limit.type === "requests") return usage?.requests || 0;
   return limit.type === "tokens" ? usage?.tokens || 0 : usage?.cost || 0;
 }
 
@@ -50,9 +51,13 @@ export function keyLimitStatus(key, usage, now = new Date()) {
   };
 }
 
-/** "$3.20" / "1.2M tokens" ("1.2M" with unit: false). */
+/** "$3.20" / "1.2M tokens" / "500 reqs" ("1.2M" with unit: false). */
 export function formatLimitAmount(type, n, { unit = true } = {}) {
   const value = Number(n) || 0;
+  if (type === "requests") {
+    const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
+    return unit ? `${compact} reqs` : compact;
+  }
   if (type === "tokens") {
     const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
     return unit ? `${compact} tokens` : compact;
@@ -69,7 +74,9 @@ function parseLimit(input) {
   const n = Number(value);
   const max = KEY_LIMIT_MAX[type];
   if (!Number.isFinite(n) || n <= 0 || n > max) return { ok: false, error: `Limit must be greater than 0 and at most ${max}` };
-  if (type === "tokens" && !Number.isInteger(n)) return { ok: false, error: "Token limit must be a whole number" };
+  if ((type === "tokens" || type === "requests") && !Number.isInteger(n)) {
+    return { ok: false, error: `${type === "requests" ? "Request" : "Token"} limit must be a whole number` };
+  }
   return { ok: true, value: { type, value: n, reset } };
 }
 

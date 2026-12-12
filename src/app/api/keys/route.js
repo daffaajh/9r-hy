@@ -3,6 +3,7 @@ import { getApiKeys, createApiKey } from "@/lib/localDb";
 import { getApiKeyPeriodUsage, getAllApiKeysUsageStats } from "@/lib/db/index.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { keyLimitStatus, validateKeyLimitInput } from "@/shared/utils/keyLimits.js";
+import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 
 export const dynamic = "force-dynamic";
 
@@ -40,15 +41,23 @@ export async function POST(request) {
     const limits = validateKeyLimitInput(body);
     if (!limits.ok) return NextResponse.json({ error: limits.error }, { status: 400 });
 
+    let access = null;
+    if (body.access !== undefined) {
+      const checked = validateKeyAccessInput(body.access);
+      if (!checked.ok) return NextResponse.json({ error: checked.error }, { status: 400 });
+      access = checked.value;
+    }
+
     // Always get machineId from server
     const machineId = await getConsistentMachineId();
-    const apiKey = await createApiKey(name, machineId, limits.value);
+    const apiKey = await createApiKey(name, machineId, limits.value, access);
 
     return NextResponse.json({
       key: apiKey.key,
       name: apiKey.name,
       id: apiKey.id,
       machineId: apiKey.machineId,
+      access: apiKey.access,
     }, { status: 201 });
   } catch (error) {
     console.log("Error creating key:", error);
