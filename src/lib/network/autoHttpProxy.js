@@ -678,13 +678,18 @@ export async function applyActiveProxiesOneToOne({ proxyIds = null, connectionId
   for (const conn of activeConnections) {
     const pid = conn?.providerSpecificData?.proxyPoolId || null;
     const pool = pid ? poolById.get(pid) : null;
+    if (connFilter) {
+      if (connFilter.has(conn.id)) {
+        connectionsNeedingProxy.push(conn);
+      } else if (pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id)) {
+        claimedPoolIds.add(pool.id);
+      }
+      continue;
+    }
+
     if (pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id)) {
       claimedPoolIds.add(pool.id);
-      if (connFilter && connFilter.has(conn.id)) {
-        // Explicit re-assign requested in picker: allow replacing if desired? Keep existing healthy unless unassigned.
-        continue;
-      }
-    } else if (!connFilter || connFilter.has(conn.id)) {
+    } else {
       connectionsNeedingProxy.push(conn);
     }
   }
@@ -702,6 +707,14 @@ export async function applyActiveProxiesOneToOne({ proxyIds = null, connectionId
   for (const conn of connectionsNeedingProxy) {
     const proxy = greenUnused.shift();
     if (!proxy) break;
+    const oldPoolId = conn?.providerSpecificData?.proxyPoolId || null;
+    if (oldPoolId && oldPoolId !== proxy.id) {
+      await updateProxyPool(oldPoolId, {
+        usageState: "unused",
+        boundConnectionId: null,
+        boundConnectionLabel: null,
+      }).catch(() => {});
+    }
     await updateProviderConnection(conn.id, {
       providerSpecificData: {
         ...(conn.providerSpecificData || {}),

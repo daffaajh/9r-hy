@@ -783,13 +783,11 @@ export default function ProxyPoolsPage() {
   };
 
   const handleSelectGreen = async () => {
-    const greenIds = visiblePools
-      .filter((p) => p.isActive && p.testStatus === "active")
-      .map((p) => p.id);
-    if (greenIds.length === 0) {
-      notify.warning("No active (green) proxies found");
+    if (greenUnusedPools.length === 0) {
+      notify.warning("Tidak ada proxy hijau di Unused / Standby. Klik Farm Proxy dulu atau Unbind proxy lama.");
       return;
     }
+    const greenIds = greenUnusedPools.map((p) => p.id);
     setSelectedPoolIds(greenIds);
     const meta = await refreshAutoFetchMeta();
     const conns = meta?.connections || providerConnections;
