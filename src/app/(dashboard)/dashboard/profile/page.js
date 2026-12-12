@@ -24,6 +24,11 @@ export default function ProfilePage() {
   const [passwords, setPasswords] = useState({ current: "", new: "", confirm: "" });
   const [passStatus, setPassStatus] = useState({ type: "", message: "" });
   const [passLoading, setPassLoading] = useState(false);
+  const [secCodeEnabled, setSecCodeEnabled] = useState(false);
+  const [secCodeWebhookUrl, setSecCodeWebhookUrl] = useState("");
+  const [secCodeLoading, setSecCodeLoading] = useState(false);
+  const [secCodeTestLoading, setSecCodeTestLoading] = useState(false);
+  const [secCodeStatus, setSecCodeStatus] = useState({ type: "", message: "" });
   const [dbLoading, setDbLoading] = useState(false);
   const [dbStatus, setDbStatus] = useState({ type: "", message: "" });
   const [dbAuth, setDbAuth] = useState({ open: false, mode: "", password: "" });
@@ -116,6 +121,8 @@ export default function ProfilePage() {
           outboundProxyUrl: data?.outboundProxyUrl || "",
           outboundNoProxy: data?.outboundNoProxy || "",
         });
+        setSecCodeEnabled(data?.securityCodeEnabled === true);
+        setSecCodeWebhookUrl(data?.securityCodeWebhookUrl || "");
         setLoading(false);
       })
       .catch((err) => {
@@ -218,6 +225,90 @@ export default function ProfilePage() {
       setProxyStatus({ type: "error", message: "An error occurred" });
     } finally {
       setProxyLoading(false);
+    }
+  };
+
+  const handleToggleSecurityCode = async (enabled) => {
+    setSecCodeLoading(true);
+    setSecCodeStatus({ type: "", message: "" });
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          securityCodeEnabled: enabled,
+          securityCodeWebhookUrl: secCodeWebhookUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setSettings((prev) => ({ ...prev, ...data }));
+        setSecCodeEnabled(data.securityCodeEnabled === true);
+        setSecCodeStatus({
+          type: "success",
+          message: enabled ? "Security Code enabled" : "Security Code disabled",
+        });
+      } else {
+        setSecCodeStatus({ type: "error", message: data.error || "Failed to update Security Code" });
+      }
+    } catch {
+      setSecCodeStatus({ type: "error", message: "An error occurred" });
+    } finally {
+      setSecCodeLoading(false);
+    }
+  };
+
+  const handleSaveSecurityWebhook = async (e) => {
+    e.preventDefault();
+    setSecCodeLoading(true);
+    setSecCodeStatus({ type: "", message: "" });
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          securityCodeEnabled: secCodeEnabled,
+          securityCodeWebhookUrl: secCodeWebhookUrl.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setSettings((prev) => ({ ...prev, ...data }));
+        setSecCodeStatus({ type: "success", message: "Webhook URL saved" });
+      } else {
+        setSecCodeStatus({ type: "error", message: data.error || "Failed to save webhook URL" });
+      }
+    } catch {
+      setSecCodeStatus({ type: "error", message: "An error occurred" });
+    } finally {
+      setSecCodeLoading(false);
+    }
+  };
+
+  const handleTestSecurityWebhook = async () => {
+    const url = secCodeWebhookUrl.trim();
+    if (!url) {
+      setSecCodeStatus({ type: "error", message: "Please enter a Discord Webhook URL first" });
+      return;
+    }
+    setSecCodeTestLoading(true);
+    setSecCodeStatus({ type: "", message: "" });
+    try {
+      const res = await fetch("/api/settings/security-code/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ webhookUrl: url }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setSecCodeStatus({ type: "success", message: "Test message sent to Discord webhook" });
+      } else {
+        setSecCodeStatus({ type: "error", message: data.error || "Webhook test failed" });
+      }
+    } catch {
+      setSecCodeStatus({ type: "error", message: "An error occurred" });
+    } finally {
+      setSecCodeTestLoading(false);
     }
   };
 
@@ -933,6 +1024,55 @@ export default function ProfilePage() {
                 </div>
               </form>
             )}
+
+            {/* Security Code (2FA via Discord Webhook) */}
+            <div className="pt-4 border-t border-border/50 flex flex-col gap-4">
+              <div className="flex items-start sm:items-center justify-between gap-4">
+                <div className="flex-1 min-w-0">
+                  <p className="font-medium text-sm sm:text-base">Security Code</p>
+                  <p className="text-xs sm:text-sm text-text-muted">
+                    When ON, signing in requires a 6-digit verification code sent to your Discord webhook along with IP &amp; device log.
+                  </p>
+                </div>
+                <Toggle
+                  checked={secCodeEnabled}
+                  onChange={() => handleToggleSecurityCode(!secCodeEnabled)}
+                  disabled={loading || secCodeLoading}
+                />
+              </div>
+
+              <form onSubmit={handleSaveSecurityWebhook} className="flex flex-col gap-3">
+                <div className="flex flex-col gap-2">
+                  <label className="text-xs sm:text-sm font-medium">Discord Webhook URL</label>
+                  <Input
+                    type="url"
+                    placeholder="https://discord.com/api/webhooks/..."
+                    value={secCodeWebhookUrl}
+                    onChange={(e) => setSecCodeWebhookUrl(e.target.value)}
+                  />
+                </div>
+                {secCodeStatus.message && (
+                  <p className={`text-xs sm:text-sm ${secCodeStatus.type === "error" ? "text-red-500" : "text-green-500"}`}>
+                    {secCodeStatus.message}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <Button type="submit" variant="primary" size="sm" loading={secCodeLoading}>
+                    Save Webhook
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon="send"
+                    loading={secCodeTestLoading}
+                    onClick={handleTestSecurityWebhook}
+                  >
+                    Test
+                  </Button>
+                </div>
+              </form>
+            </div>
           </div>
         </Card>
 

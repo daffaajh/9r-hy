@@ -28,6 +28,8 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { recordApiKeyIpActivity } from "@/lib/db/repos/apiKeysRepo.js";
+import { extractRequestIp } from "@/lib/auth/securityCode.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -99,6 +101,26 @@ export async function handleChat(request, clientRawRequest = null) {
   const keyAccess = await getKeyAccessContext(request);
   const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
   if (keyAccessDenied) return keyAccessDenied;
+
+  // Record IP activity for valid API key requests (non-blocking)
+  const clientIp = keyAccess?.clientIp || extractRequestIp(request);
+  if (apiKey) {
+    if (!globalThis._lastKeyIpMap) globalThis._lastKeyIpMap = new Map();
+    globalThis._lastKeyIpMap.set(apiKey, {
+      ip: clientIp,
+      userAgent: request?.headers?.get?.("user-agent") || "",
+      ts: Date.now(),
+    });
+    if (keyAccess?.keyId) {
+      recordApiKeyIpActivity({
+        apiKeyId: keyAccess.keyId,
+        ip: clientIp,
+        requestsDelta: 1,
+        model: modelStr,
+        userAgent: request?.headers?.get?.("user-agent") || "",
+      }).catch(() => {});
+    }
+  }
 
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";

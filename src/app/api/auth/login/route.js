@@ -6,6 +6,14 @@ import { setDashboardAuthCookie } from "@/lib/auth/dashboardSession";
 import { isOidcConfigured } from "@/lib/auth/oidc";
 import { isSamlConfigured } from "@/lib/auth/saml.js";
 import { checkLock, recordFail, recordSuccess, getClientIp } from "@/lib/auth/loginLimiter";
+import {
+  extractRequestIp,
+  extractDeviceLog,
+  isValidDiscordWebhookUrl,
+  createSecurityChallenge,
+  verifySecurityChallenge,
+  sendDiscordSecurityCode,
+} from "@/lib/auth/securityCode";
 import { isLocalRequest } from "@/dashboardGuard";
 
 const RESET_HINT = "Forgot password? Reset to default via 9Router CLI → Settings → Reset Password to Default.";
@@ -29,12 +37,26 @@ export async function POST(request) {
       );
     }
 
-    const { password } = await request.json();
+    const body = await request.json();
+    const { password, challengeId, verificationCode } = body;
     const settings = await getSettings();
 
     // Block login via tunnel/tailscale if dashboard access is disabled
     if (isTunnelRequest(request, settings) && settings.tunnelDashboardAccess !== true) {
       return NextResponse.json({ error: "Dashboard access via tunnel is disabled" }, { status: 403 });
+    }
+
+    // Step 2 of Security Code 2FA: verify submitted 6-digit code
+    if (challengeId) {
+      const check = verifySecurityChallenge(challengeId, verificationCode);
+      if (!check.ok) {
+        recordFail(ip);
+        return NextResponse.json({ error: check.error }, { status: 401, headers: NO_STORE_HEADERS });
+      }
+      recordSuccess(ip);
+      const cookieStore = await cookies();
+      await setDashboardAuthCookie(cookieStore, request);
+      return NextResponse.json({ success: true, mustChangePassword: false }, { headers: NO_STORE_HEADERS });
     }
 
     // Default password is '123456' if not set
@@ -84,6 +106,36 @@ export async function POST(request) {
         return NextResponse.json(
           { success: false, error: "Default password must be changed before remote access. Change it from the local machine (or set INITIAL_PASSWORD).", mustChangePassword },
           { status: 403, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      // If Security Code (2FA) is enabled and webhook is configured, require verification code
+      if (settings.securityCodeEnabled === true && isValidDiscordWebhookUrl(settings.securityCodeWebhookUrl)) {
+        const reqIp = extractRequestIp(request);
+        const device = extractDeviceLog(request);
+        const challenge = createSecurityChallenge({ ip: reqIp, userAgent: device.userAgent });
+        try {
+          await sendDiscordSecurityCode(settings.securityCodeWebhookUrl, {
+            code: challenge.code,
+            ip: reqIp,
+            userAgent: device.userAgent,
+            host: device.host,
+            isTest: false,
+          });
+        } catch (err) {
+          return NextResponse.json(
+            { error: "Unable to dispatch verification code. Please check security settings." },
+            { status: 502, headers: NO_STORE_HEADERS }
+          );
+        }
+        return NextResponse.json(
+          {
+            success: false,
+            requiresVerification: true,
+            challengeId: challenge.challengeId,
+            expiresInSec: challenge.expiresInSec,
+          },
+          { headers: NO_STORE_HEADERS }
         );
       }
 

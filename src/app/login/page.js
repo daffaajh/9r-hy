@@ -18,6 +18,8 @@ export default function LoginPage() {
   const [samlLoginLabel, setSamlLoginLabel] = useState("Sign in with SAML SSO");
   const [mustChange, setMustChange] = useState(false);
   const [newPassword, setNewPassword] = useState("");
+  const [challengeId, setChallengeId] = useState(null);
+  const [verificationCode, setVerificationCode] = useState("");
 
   // Countdown for rate-limit
   useEffect(() => {
@@ -78,6 +80,11 @@ export default function LoginPage() {
 
       if (res.ok) {
         const data = await res.json();
+        if (data.requiresVerification && data.challengeId) {
+          setChallengeId(data.challengeId);
+          setVerificationCode("");
+          return;
+        }
         if (data.mustChangePassword) {
           setMustChange(true);
           return;
@@ -90,6 +97,32 @@ export default function LoginPage() {
         if (data.retryAfter) setRetryAfter(Number(data.retryAfter));
       }
     } catch (err) {
+      setError("An error occurred. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyCode = async (e) => {
+    e.preventDefault();
+    if (!challengeId || !verificationCode.trim()) return;
+    setLoading(true);
+    setError("");
+
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ challengeId, verificationCode: verificationCode.trim() }),
+      });
+
+      if (res.ok) {
+        window.location.assign("/dashboard");
+      } else {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || "Invalid verification code");
+      }
+    } catch {
       setError("An error occurred. Please try again.");
     } finally {
       setLoading(false);
@@ -170,7 +203,50 @@ export default function LoginPage() {
         </div>
 
         <Card>
-          {mustChange ? (
+          {challengeId ? (
+            <form onSubmit={handleVerifyCode} className="flex flex-col gap-4">
+              <div className="text-center">
+                <p className="text-base font-semibold text-text-main">Verification Code</p>
+                <p className="text-xs text-text-muted mt-1">
+                  Enter the 6-digit verification code to continue.
+                </p>
+              </div>
+              <Input
+                label="Verification Code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="000000"
+                maxLength={6}
+                value={verificationCode}
+                onChange={(e) => setVerificationCode(e.target.value.replace(/[^0-9]/g, ""))}
+                required
+                autoFocus
+                error={error}
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                className="w-full"
+                loading={loading}
+                disabled={verificationCode.trim().length < 6}
+              >
+                Verify
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                className="w-full"
+                onClick={() => {
+                  setChallengeId(null);
+                  setVerificationCode("");
+                  setError("");
+                }}
+              >
+                Back
+              </Button>
+            </form>
+          ) : mustChange ? (
             <form onSubmit={handleSetNewPassword} className="flex flex-col gap-4">
               <p className="text-sm text-amber-700 dark:text-amber-400 text-center">
                 Set a new password before accessing the dashboard remotely.

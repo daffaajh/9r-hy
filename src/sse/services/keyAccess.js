@@ -26,7 +26,8 @@
 // The same context enforces per-key limits on ANY key (restricted or not): an
 // expired key gets 401, a key over its USD/token limit gets 429. Both carry
 // x-should-retry:false so SDK clients do not hammer a hard limit.
-import { getApiKeyByKey, getApiKeyPeriodUsage } from "@/lib/db/repos/apiKeysRepo.js";
+import { getApiKeyByKey, getApiKeyPeriodUsage, isIpBlockedForKey } from "@/lib/db/repos/apiKeysRepo.js";
+import { extractRequestIp } from "@/lib/auth/securityCode.js";
 import { isKeyExpired, keyLimitStatus, formatLimitAmount } from "@/shared/utils/keyLimits.js";
 import { getCombos } from "@/lib/db/repos/combosRepo.js";
 import { getModelInfo, getComboModels } from "./model.js";
@@ -106,12 +107,33 @@ export async function getKeyAccessContext(request) {
   if (!apiKey) return null;
   const record = await getApiKeyByKey(apiKey);
   if (!record) return null;
-  const denied = await checkKeyLimits(record);
+  const clientIp = extractRequestIp(request);
+  const ipBlocked = await isIpBlockedForKey(record.id, clientIp).catch(() => false);
+  const name = record.name || record.id;
+  const denied = ipBlocked
+    ? keyLimitResponse(
+        HTTP_STATUS.FORBIDDEN,
+        "permission_error",
+        "ip_blocked",
+        `IP address "${clientIp}" is blocked for API key "${name}".`
+      )
+    : await checkKeyLimits(record);
   const restricted = !!record.access?.restricted;
-  if (!restricted && !denied) return null;
+  if (!restricted && !denied) {
+    return {
+      keyId: record.id,
+      keyName: name,
+      clientIp,
+      restricted: false,
+      denied: null,
+      allow: [],
+      _sets: null,
+    };
+  }
   return {
     keyId: record.id,
-    keyName: record.name || record.id,
+    keyName: name,
+    clientIp,
     restricted,
     denied,
     allow: record.access?.allow || [],

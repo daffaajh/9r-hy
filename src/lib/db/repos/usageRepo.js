@@ -309,6 +309,24 @@ export async function saveRequestUsage(entry) {
     if (inserted) {
       pushToRing(entry);
       scheduleStatsEvent("update", 250);
+      if (entry.apiKey && (promptTokens > 0 || completionTokens > 0)) {
+        const recentIp = globalThis._lastKeyIpMap?.get(entry.apiKey);
+        const ip = entry.clientIp || recentIp?.ip || null;
+        if (ip) {
+          import("./apiKeysRepo.js")
+            .then(({ recordApiKeyIpTokensByKey }) =>
+              recordApiKeyIpTokensByKey({
+                apiKey: entry.apiKey,
+                ip,
+                promptTokens,
+                completionTokens,
+                model: entry.model || null,
+                userAgent: recentIp?.userAgent || null,
+              })
+            )
+            .catch(() => {});
+        }
+      }
     }
   } catch (e) {
     console.error("Failed to save usage stats:", e);

@@ -731,8 +731,10 @@ export async function GET(request) {
   try {
     // Detect cross-instance recursive /models fetch (another 9router fetching our /models)
     const skipDynamicFetch = request?.headers?.get(INTERNAL_MODELS_FETCH_HEADER) === "1";
+    const keyCtx = await getKeyAccessContext(request);
+    if (keyCtx?.denied) return keyCtx.denied;
     const data = await filterModelsListForKey(
-      await getKeyAccessContext(request),
+      keyCtx,
       await buildModelsList([LLM_KIND], { skipDynamicFetch })
     );
     return Response.json({ object: "list", data }, {

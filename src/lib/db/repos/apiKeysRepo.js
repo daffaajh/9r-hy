@@ -143,3 +143,124 @@ export async function getAllApiKeysUsageStats() {
   }
   return map;
 }
+
+/** Check whether a specific IP is blocked for the given API key ID. */
+export async function isIpBlockedForKey(apiKeyId, ip) {
+  if (!apiKeyId || !ip) return false;
+  const db = await getAdapter();
+  const row = db.get(
+    `SELECT isBlocked FROM apiKeyIpActivity WHERE apiKeyId = ? AND ip = ?`,
+    [apiKeyId, String(ip).trim()]
+  );
+  return row?.isBlocked === 1 || row?.isBlocked === true;
+}
+
+/** Record/increment IP activity (requests, tokens, model, userAgent) for an API key. */
+export async function recordApiKeyIpActivity({
+  apiKeyId,
+  ip,
+  requestsDelta = 1,
+  promptTokens = 0,
+  completionTokens = 0,
+  model = null,
+  userAgent = null,
+}) {
+  if (!apiKeyId || !ip) return;
+  const cleanIp = String(ip).trim();
+  if (!cleanIp) return;
+  const db = await getAdapter();
+  const now = new Date().toISOString();
+  const ua = userAgent ? String(userAgent).slice(0, 300) : null;
+  const mdl = model ? String(model).slice(0, 160) : null;
+  db.run(
+    `INSERT INTO apiKeyIpActivity(apiKeyId, ip, requests, promptTokens, completionTokens, lastModel, lastUserAgent, lastSeenAt, isBlocked)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0)
+     ON CONFLICT(apiKeyId, ip) DO UPDATE SET
+       requests = apiKeyIpActivity.requests + excluded.requests,
+       promptTokens = apiKeyIpActivity.promptTokens + excluded.promptTokens,
+       completionTokens = apiKeyIpActivity.completionTokens + excluded.completionTokens,
+       lastModel = COALESCE(excluded.lastModel, apiKeyIpActivity.lastModel),
+       lastUserAgent = COALESCE(excluded.lastUserAgent, apiKeyIpActivity.lastUserAgent),
+       lastSeenAt = excluded.lastSeenAt`,
+    [
+      apiKeyId,
+      cleanIp,
+      Math.max(0, Number(requestsDelta) || 0),
+      Math.max(0, Number(promptTokens) || 0),
+      Math.max(0, Number(completionTokens) || 0),
+      mdl,
+      ua,
+      now,
+    ]
+  );
+}
+
+/** Add token usage to an IP activity row by raw API key string. */
+export async function recordApiKeyIpTokensByKey({ apiKey, ip, promptTokens = 0, completionTokens = 0, model = null, userAgent = null }) {
+  if (!apiKey || !ip) return;
+  const rec = await getApiKeyByKey(apiKey);
+  if (!rec) return;
+  await recordApiKeyIpActivity({
+    apiKeyId: rec.id,
+    ip,
+    requestsDelta: 0,
+    promptTokens,
+    completionTokens,
+    model,
+    userAgent,
+  });
+}
+
+/** List all recorded/blocked IPs for an API key, newest first. */
+export async function getApiKeyIpActivities(apiKeyId) {
+  if (!apiKeyId) return [];
+  const db = await getAdapter();
+  const rows = db.all(
+    `SELECT apiKeyId, ip, requests, promptTokens, completionTokens, lastModel, lastUserAgent, lastSeenAt, isBlocked, blockedAt
+     FROM apiKeyIpActivity
+     WHERE apiKeyId = ?
+     ORDER BY isBlocked DESC, lastSeenAt DESC`,
+    [apiKeyId]
+  );
+  return rows.map((r) => ({
+    ip: r.ip,
+    requests: Number(r.requests) || 0,
+    promptTokens: Number(r.promptTokens) || 0,
+    completionTokens: Number(r.completionTokens) || 0,
+    lastModel: r.lastModel || null,
+    lastUserAgent: r.lastUserAgent || null,
+    lastSeenAt: r.lastSeenAt || null,
+    isBlocked: r.isBlocked === 1 || r.isBlocked === true,
+    blockedAt: r.blockedAt || null,
+  }));
+}
+
+/** Block or unblock an IP for an API key (creates row if IP hasn't been seen yet). */
+export async function setApiKeyIpBlocked(apiKeyId, ip, blocked) {
+  if (!apiKeyId || !ip) return null;
+  const cleanIp = String(ip).trim();
+  if (!cleanIp) return null;
+  const db = await getAdapter();
+  const isBlocked = blocked ? 1 : 0;
+  const blockedAt = blocked ? new Date().toISOString() : null;
+  db.run(
+    `INSERT INTO apiKeyIpActivity(apiKeyId, ip, requests, promptTokens, completionTokens, lastSeenAt, isBlocked, blockedAt)
+     VALUES(?, ?, 0, 0, 0, NULL, ?, ?)
+     ON CONFLICT(apiKeyId, ip) DO UPDATE SET
+       isBlocked = excluded.isBlocked,
+       blockedAt = excluded.blockedAt`,
+    [apiKeyId, cleanIp, isBlocked, blockedAt]
+  );
+  return getApiKeyIpActivities(apiKeyId);
+}
+
+/** Delete an IP activity row for an API key. */
+export async function deleteApiKeyIpActivity(apiKeyId, ip) {
+  if (!apiKeyId || !ip) return false;
+  const db = await getAdapter();
+  const res = db.run(
+    `DELETE FROM apiKeyIpActivity WHERE apiKeyId = ? AND ip = ?`,
+    [apiKeyId, String(ip).trim()]
+  );
+  return (res?.changes ?? 0) > 0;
+}

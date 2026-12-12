@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import Link from "next/link";
 import PropTypes from "prop-types";
 import { Card, Button, Input, Modal, CardSkeleton, Toggle, ConfirmModal } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
@@ -1176,25 +1177,7 @@ export default function APIPageClient({ machineId }) {
                     <p className="mt-1.5 truncate text-xs text-text-muted" title={key.note}>{key.note}</p>
                   )}
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-label={`Check allowed models for ${key.name}`}
-                    onClick={() => handleCheckKeyModels(key)}
-                    title="Check visible models (/v1/models)"
-                    className="flex size-8 items-center justify-center rounded-full text-text-muted opacity-100 transition-all hover:bg-black/5 hover:text-primary sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 dark:hover:bg-white/5"
-                  >
-                    <span className="material-symbols-outlined text-[18px]">checklist</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Edit API key ${key.name}`}
-                    onClick={() => handleEditKey(key)}
-                    title="Edit key"
-                    className="flex size-8 items-center justify-center rounded-full text-text-muted opacity-100 transition-all hover:bg-black/5 hover:text-primary sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 dark:hover:bg-white/5"
-                  >
-                    <span className="material-symbols-outlined text-[18px]">edit</span>
-                  </button>
+                <div className="flex items-center gap-2">
                   <Toggle
                     size="sm"
                     checked={key.isActive ?? true}
@@ -1214,14 +1197,14 @@ export default function APIPageClient({ machineId }) {
                     }}
                     title={key.isActive ? "Pause key" : "Resume key"}
                   />
-                  <button
-                    type="button"
-                    aria-label={`Delete API key ${key.name}`}
-                    onClick={() => handleDeleteKey(key.id)}
-                    className="flex size-8 items-center justify-center rounded-full text-red-500 opacity-100 transition-all hover:bg-red-500/10 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+                  <Link
+                    href={`/dashboard/endpoint/keys/${key.id}`}
+                    aria-label={`Settings for API key ${key.name}`}
+                    title="API Key Settings"
+                    className="flex size-8 items-center justify-center rounded-full text-text-muted transition-all hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
                   >
-                    <span className="material-symbols-outlined text-[18px]">delete</span>
-                  </button>
+                    <span className="material-symbols-outlined text-[18px]">settings</span>
+                  </Link>
                 </div>
                 <div className="col-span-2 flex flex-wrap items-center gap-x-4 gap-y-1.5">
                   <span className="text-xs text-text-muted">

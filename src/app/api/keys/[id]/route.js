@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
+import { getApiKeyPeriodUsage, getAllApiKeysUsageStats, getApiKeyIpActivities } from "@/lib/db/index.js";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
-import { validateKeyLimitInput } from "@/shared/utils/keyLimits.js";
+import { validateKeyLimitInput, keyLimitStatus } from "@/shared/utils/keyLimits.js";
 import { API_KEY_NAME_MAX_LENGTH, API_KEY_NOTE_MAX_LENGTH } from "@/shared/constants/apiKeys.js";
 
-// GET /api/keys/[id] - Get single key
+export const dynamic = "force-dynamic";
+
+// GET /api/keys/[id] - Get single key with usage stats, limit status, and IP activities
 export async function GET(request, { params }) {
   try {
     const { id } = await params;
@@ -12,6 +15,14 @@ export async function GET(request, { params }) {
     if (!key) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
+    const [usageByKey, ipActivities, periodUsage] = await Promise.all([
+      getAllApiKeysUsageStats().catch(() => new Map()),
+      getApiKeyIpActivities(id).catch(() => []),
+      key.limit ? getApiKeyPeriodUsage(key.key, key.limit.reset).catch(() => null) : Promise.resolve(null),
+    ]);
+    key.usageStats = usageByKey.get(key.key) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+    key.limitStatus = keyLimitStatus(key, periodUsage);
+    key.ipActivities = ipActivities;
     return NextResponse.json({ key });
   } catch (error) {
     console.log("Error fetching key:", error);
