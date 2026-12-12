@@ -51,6 +51,12 @@ export default function ProxyPoolsPage() {
   const [autoEnabled, setAutoEnabled] = useState(false);
   const [autoLastRunAt, setAutoLastRunAt] = useState(null);
   const [farmState, setFarmState] = useState(null);
+  const [builtinSourcesCount, setBuiltinSourcesCount] = useState(53);
+  const [customSources, setCustomSources] = useState([]);
+  const [showSourcesModal, setShowSourcesModal] = useState(false);
+  const [newSourceUrl, setNewSourceUrl] = useState("");
+  const [newSourceType, setNewSourceType] = useState("auto");
+  const [sourceBusy, setSourceBusy] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [testingId, setTestingId] = useState(null);
   const [selectedPoolIds, setSelectedIds] = useState([]);
@@ -70,6 +76,14 @@ export default function ProxyPoolsPage() {
   const unusedPools = useMemo(
     () => visiblePools.filter((p) => p.usageState !== "used" && (p.boundConnectionCount || 0) === 0),
     [visiblePools]
+  );
+  const failedPools = useMemo(
+    () => visiblePools.filter((p) => p.testStatus === "error"),
+    [visiblePools]
+  );
+  const greenUnusedPools = useMemo(
+    () => unusedPools.filter((p) => p.isActive && p.testStatus === "active"),
+    [unusedPools]
   );
   const selectedIds = getVisibleProxyPoolSelection(visiblePools, selectedPoolIds);
   const visiblePoolsRef = useRef([]);
@@ -109,6 +123,8 @@ export default function ProxyPoolsPage() {
         if (data) {
           setAutoEnabled(Boolean(data.enabled));
           setAutoLastRunAt(data.lastRunAt || null);
+          if (typeof data.builtinSourcesCount === "number") setBuiltinSourcesCount(data.builtinSourcesCount);
+          if (Array.isArray(data.customSources)) setCustomSources(data.customSources);
           if (data.farm) setFarmState(data.farm);
         }
       })
@@ -738,6 +754,117 @@ export default function ProxyPoolsPage() {
     }
   };
 
+  const handleSelectGreen = () => {
+    const greenIds = visiblePools
+      .filter((p) => p.isActive && p.testStatus === "active")
+      .map((p) => p.id);
+    if (greenIds.length === 0) {
+      notify.warning("No active (green) proxies found");
+      return;
+    }
+    setSelectedPoolIds(greenIds);
+    notify.info(`Selected ${greenIds.length} active (green) proxy`);
+  };
+
+  const handleApplyGreenOneToOne = async () => {
+    const selectedGreenIds = selectedIds.filter((id) =>
+      greenUnusedPools.some((p) => p.id === id)
+    );
+    setBulkBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "apply-green",
+          proxyIds: selectedGreenIds.length > 0 ? selectedGreenIds : null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Failed to apply green proxies 1:1");
+        return;
+      }
+      await fetchProxyPools();
+      clearSelection();
+      notify.success(
+        `Applied ${data.applied || 0} green proxies 1:1 (${data.unassignedConnections || 0} connections left without proxy)`
+      );
+    } catch {
+      notify.error("Failed to apply green proxies 1:1");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleDeleteFailed = () => {
+    if (failedPools.length === 0) return;
+    setConfirmState({
+      title: "Delete Failed Proxies",
+      message: `Delete all ${failedPools.length} failed proxies? Any bound connections will be unbound automatically.`,
+      onConfirm: async () => {
+        setConfirmState(null);
+        setBulkBusy(true);
+        let deleted = 0;
+        for (const p of failedPools) {
+          try {
+            const res = await fetch(`/api/proxy-pools/${p.id}`, { method: "DELETE" });
+            if (res.ok) deleted += 1;
+          } catch {}
+        }
+        await fetchProxyPools();
+        clearSelection();
+        setBulkBusy(false);
+        notify.success(`Deleted ${deleted} failed proxies`);
+      },
+    });
+  };
+
+  const handleAddCustomSource = async (e) => {
+    e.preventDefault();
+    if (!newSourceUrl.trim()) return;
+    setSourceBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "add-source", url: newSourceUrl.trim(), type: newSourceType }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Failed to add source");
+        return;
+      }
+      setCustomSources(data.customSources || []);
+      setNewSourceUrl("");
+      notify.success("Custom proxy source added");
+    } catch {
+      notify.error("Failed to add source");
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
+  const handleDeleteCustomSource = async (id) => {
+    setSourceBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete-source", id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setCustomSources(data.customSources || []);
+        notify.success("Source deleted");
+      }
+    } catch {
+      notify.error("Failed to delete source");
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
   const activeCount = useMemo(
     () => proxyPools.filter((pool) => pool.isActive === true).length,
     [proxyPools]
@@ -844,6 +971,14 @@ export default function ProxyPoolsPage() {
           >
             Rotate 1:1
           </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon="link"
+            onClick={() => setShowSourcesModal(true)}
+          >
+            Sources ({builtinSourcesCount + customSources.length})
+          </Button>
           <Button size="sm" variant="secondary" icon="upload" onClick={openBatchImportModal}>
             Batch Import
           </Button>
@@ -921,6 +1056,51 @@ export default function ProxyPoolsPage() {
           <Badge variant="default">Total: {proxyPools.length}</Badge>
           <Badge variant="success">Active: {activeCount}</Badge>
           <span className="text-xs text-text-muted">Showing {visiblePools.length} · Shift+click to select a range</span>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            {visiblePools.length > 0 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={healthChecking ? "progress_activity" : "health_and_safety"}
+                onClick={handleHealthCheck}
+                disabled={healthChecking || bulkBusy}
+              >
+                {healthChecking ? `Checking ${healthProgress.current}/${healthProgress.total}` : "Health Check All"}
+              </Button>
+            )}
+            {failedPools.length > 0 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="delete_sweep"
+                onClick={handleDeleteFailed}
+                disabled={bulkBusy || healthChecking}
+              >
+                Delete Failed ({failedPools.length})
+              </Button>
+            )}
+            {visiblePools.some((p) => p.isActive && p.testStatus === "active") && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="check_circle"
+                onClick={handleSelectGreen}
+                disabled={bulkBusy || healthChecking}
+              >
+                Select All Green
+              </Button>
+            )}
+            {greenUnusedPools.length > 0 && (
+              <Button
+                size="sm"
+                icon="hub"
+                onClick={handleApplyGreenOneToOne}
+                disabled={bulkBusy || healthChecking}
+              >
+                Apply Green 1:1 ({greenUnusedPools.length})
+              </Button>
+            )}
+          </div>
         </div>
 
         {(selectedIds.length > 0 || healthChecking) && (
@@ -1149,6 +1329,64 @@ export default function ProxyPoolsPage() {
           </div>
         )}
       </Card>
+
+      <Modal
+        isOpen={showSourcesModal}
+        title={`Proxy Sources (${builtinSourcesCount} built-in + ${customSources.length} custom)`}
+        onClose={() => !sourceBusy && setShowSourcesModal(false)}
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-xs text-text-muted">
+            Add web URLs (raw IP:port text, HTML tables like free-proxy-list.net, or JSON) to include them when farming proxies.
+          </p>
+          <form onSubmit={handleAddCustomSource} className="flex flex-col gap-2 sm:flex-row">
+            <Input
+              value={newSourceUrl}
+              onChange={(e) => setNewSourceUrl(e.target.value)}
+              placeholder="https://example.com/proxies.txt"
+              className="flex-1"
+            />
+            <select
+              value={newSourceType}
+              onChange={(e) => setNewSourceType(e.target.value)}
+              className="rounded-lg border border-border bg-background px-2 py-2 text-xs text-text-main"
+            >
+              <option value="auto">Auto (Text / HTML)</option>
+              <option value="text">Raw Text</option>
+              <option value="html">HTML Table</option>
+            </select>
+            <Button type="submit" size="sm" loading={sourceBusy} disabled={sourceBusy || !newSourceUrl.trim()}>
+              Add
+            </Button>
+          </form>
+
+          <div className="max-h-64 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60">
+            {customSources.length === 0 ? (
+              <p className="py-6 text-center text-xs text-text-muted">
+                No custom sources added yet ({builtinSourcesCount} built-in sources are active).
+              </p>
+            ) : (
+              customSources.map((src) => (
+                <div key={src.id || src.url} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-mono text-text-main">{src.url}</p>
+                    <span className="text-[10px] uppercase text-text-muted">{src.type || "auto"}</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sourceBusy}
+                    onClick={() => handleDeleteCustomSource(src.id)}
+                    className="rounded p-1 text-red-500 hover:bg-red-500/10"
+                    title="Delete source"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">delete</span>
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         isOpen={showBatchImportModal}

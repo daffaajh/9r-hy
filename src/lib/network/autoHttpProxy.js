@@ -139,6 +139,30 @@ const FARM_TEST_URL = "https://api.ipify.org";
 const FARM_TEST_METHOD = "GET";
 const FARM_TEST_TIMEOUT_MS = 6000;
 
+export const BUILTIN_SOURCE_COUNT = PRIORITY_PROXY_SOURCES.length + FALLBACK_PROXY_SOURCES.length;
+
+function extractLinesByType(raw, type = "auto") {
+  if (!raw) return [];
+  if (type === "geonode") {
+    try {
+      const parsed = JSON.parse(raw);
+      const rows = Array.isArray(parsed?.data) ? parsed.data : [];
+      return rows.map((r) => `${r.ip}:${r.port}`);
+    } catch {
+      return [];
+    }
+  }
+  if (type === "html" || type === "auto") {
+    const out = [];
+    const tdRe = /(\d{1,3}(?:\.\d{1,3}){3})<\/td>\s*<td>(\d{1,5})/g;
+    let m;
+    while ((m = tdRe.exec(raw)) !== null) out.push(`${m[1]}:${m[2]}`);
+    const plain = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b/g) || [];
+    return out.concat(plain);
+  }
+  return raw.split(/\r?\n/);
+}
+
 const IP_PORT_RE = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/;
 const AUTO_PROXY_PREFIX = "Auto HTTP ";
 const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
@@ -243,28 +267,17 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
     etaSeconds: 0,
   });
 
+  const settings = await getSettings().catch(() => ({}));
+  const customSources = Array.isArray(settings?.customProxySources) ? settings.customProxySources : [];
+  const allPriority = [
+    ...customSources.map((s) => ({ type: s.type || "auto", url: s.url })),
+    ...PRIORITY_PROXY_SOURCES,
+  ];
+
   const priorityTexts = await Promise.all(
-    PRIORITY_PROXY_SOURCES.map(async (src) => {
+    allPriority.map(async (src) => {
       const raw = await fetchSourceText(src.url);
-      if (!raw) return [];
-      if (src.type === "geonode") {
-        try {
-          const parsed = JSON.parse(raw);
-          const rows = Array.isArray(parsed?.data) ? parsed.data : [];
-          return rows.map((r) => `${r.ip}:${r.port}`);
-        } catch {
-          return [];
-        }
-      }
-      if (src.type === "html") {
-        const out = [];
-        const tdRe = /(\d{1,3}(?:\.\d{1,3}){3})<\/td>\s*<td>(\d{1,5})/g;
-        let m;
-        while ((m = tdRe.exec(raw)) !== null) out.push(`${m[1]}:${m[2]}`);
-        const plain = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b/g) || [];
-        return out.concat(plain);
-      }
-      return raw.split(/\r?\n/);
+      return extractLinesByType(raw, src.type);
     })
   );
 
@@ -482,7 +495,7 @@ export async function runAutoHttpProxyCycle({
             proxyUrl: item.proxyUrl,
             noProxy: "",
             isActive: true,
-            strictProxy: false,
+            strictProxy: true,
             type: "http",
             testStatus: "active",
             lastTestedAt: now,
@@ -507,6 +520,7 @@ export async function runAutoHttpProxyCycle({
           providerSpecificData: {
             ...(conn.providerSpecificData || {}),
             proxyPoolId: proxy.id,
+            strictProxy: true,
           },
         });
         await updateProxyPool(proxy.id, {
@@ -514,23 +528,33 @@ export async function runAutoHttpProxyCycle({
           boundConnectionId: conn.id,
           boundConnectionLabel: connLabel(conn),
           isActive: true,
+          strictProxy: true,
           testStatus: "active",
         }).catch(() => {});
         boundConnections += 1;
       }
 
-      // Unbind any connections still pointing to dead/deleted pools if no replacement was left
+      // Never unbind a dead proxy without a replacement (would leak server IP via direct traffic).
+      // Only delete dead/replaced pools that are no longer referenced by any connection.
+      const stillReferencedPoolIds = new Set();
       for (const conn of activeConnections) {
         const pid = conn?.providerSpecificData?.proxyPoolId;
         if (pid && deadOrReplacedPoolIds.has(pid)) {
-          const nextSpecific = { ...(conn.providerSpecificData || {}) };
-          delete nextSpecific.proxyPoolId;
-          await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific }).catch(() => {});
+          // Was not replaced because no standby/farmed proxy was available yet; keep strictProxy=true
+          // and mark pool error so it cannot go direct and will be replaced on next tick.
+          stillReferencedPoolIds.add(pid);
+          await updateProxyPool(pid, {
+            isActive: false,
+            strictProxy: true,
+            testStatus: "error",
+            lastError: "Waiting for proxy replacement (strictProxy=true)",
+          }).catch(() => {});
         }
       }
 
       let deletedCount = 0;
       for (const oldId of deadOrReplacedPoolIds) {
+        if (stillReferencedPoolIds.has(oldId)) continue;
         const ok = await deleteProxyPool(oldId).catch(() => false);
         if (ok) deletedCount += 1;
       }
@@ -591,7 +615,7 @@ export async function farmProxies({ targetCount = 4, maxCandidates = 60 } = {}) 
       proxyUrl: item.proxyUrl,
       noProxy: "",
       isActive: true,
-      strictProxy: false,
+      strictProxy: true,
       type: "http",
       testStatus: "active",
       lastTestedAt: now,
@@ -617,6 +641,71 @@ export async function farmProxies({ targetCount = 4, maxCandidates = 60 } = {}) 
   return result;
 }
 
+/**
+ * Apply existing green/active unused proxies 1:1 to active provider connections
+ * that don't have a valid unique proxy yet. If there are fewer green proxies
+ * than connections, assigns as many as available and stops cleanly.
+ */
+export async function applyActiveProxiesOneToOne({ proxyIds = null } = {}) {
+  const [existingPools, allConnections] = await Promise.all([
+    getProxyPools().catch(() => []),
+    getProviderConnections().catch(() => []),
+  ]);
+
+  const activeConnections = allConnections.filter((c) => c.isActive !== false);
+  const poolById = new Map(existingPools.map((p) => [p.id, p]));
+  const claimedPoolIds = new Set();
+  const connectionsNeedingProxy = [];
+
+  for (const conn of activeConnections) {
+    const pid = conn?.providerSpecificData?.proxyPoolId || null;
+    const pool = pid ? poolById.get(pid) : null;
+    if (pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id)) {
+      claimedPoolIds.add(pool.id);
+    } else {
+      connectionsNeedingProxy.push(conn);
+    }
+  }
+
+  const idFilter = Array.isArray(proxyIds) && proxyIds.length > 0 ? new Set(proxyIds) : null;
+  const greenUnused = existingPools.filter((p) => {
+    if (claimedPoolIds.has(p.id)) return false;
+    if (p.usageState === "used") return false;
+    if (!p.isActive || p.testStatus !== "active") return false;
+    if (idFilter && !idFilter.has(p.id)) return false;
+    return true;
+  });
+
+  let applied = 0;
+  for (const conn of connectionsNeedingProxy) {
+    const proxy = greenUnused.shift();
+    if (!proxy) break;
+    await updateProviderConnection(conn.id, {
+      providerSpecificData: {
+        ...(conn.providerSpecificData || {}),
+        proxyPoolId: proxy.id,
+        strictProxy: true,
+      },
+    });
+    await updateProxyPool(proxy.id, {
+      usageState: "used",
+      boundConnectionId: conn.id,
+      boundConnectionLabel: connLabel(conn),
+      isActive: true,
+      strictProxy: true,
+      testStatus: "active",
+    }).catch(() => {});
+    applied += 1;
+  }
+
+  return {
+    ok: true,
+    applied,
+    unassignedConnections: Math.max(0, connectionsNeedingProxy.length - applied),
+    totalConnections: activeConnections.length,
+  };
+}
+
 export function startAutoHttpProxyScheduler() {
   if (globalThis._autoHttpProxyTimer) return;
 
@@ -631,6 +720,10 @@ export function startAutoHttpProxyScheduler() {
       console.warn("[AutoHttpProxy] Scheduler tick failed:", err?.message || err);
     }
   };
+
+  // Run initial check shortly after boot so restarts don't wait 30m for failover/rotation
+  const bootTimer = setTimeout(tick, 15 * 1000);
+  if (bootTimer.unref) bootTimer.unref();
 
   globalThis._autoHttpProxyTimer = setInterval(tick, HEALTH_CHECK_INTERVAL_MS);
   if (globalThis._autoHttpProxyTimer.unref) globalThis._autoHttpProxyTimer.unref();
