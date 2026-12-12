@@ -1,0 +1,49 @@
+name: Build & Release Standalone
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build Next.js standalone (Turbopack)
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          npx next build --turbopack
+          node scripts/copy-standalone-assets.mjs
+
+      - name: Package standalone archive
+        run: |
+          tar -czf 9r-hy-standalone.tar.gz -C .next/standalone .
+          ls -lh 9r-hy-standalone.tar.gz
+
+      - name: Publish GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: 9r-hy Standalone (latest)
+          prerelease: false
+          make_latest: true
+          files: 9r-hy-standalone.tar.gz
+          body: |
+            Automated standalone build for commit `${{ github.sha }}`.
+            Extract and run `node custom-server.js` (zero `npm install` or `next build` required).
