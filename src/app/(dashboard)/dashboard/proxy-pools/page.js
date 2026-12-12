@@ -59,6 +59,8 @@ export default function ProxyPoolsPage() {
   const [sourceBusy, setSourceBusy] = useState(false);
   const [providerConnections, setProviderConnections] = useState([]);
   const [showApplyModal, setShowApplyModal] = useState(false);
+  const [assignModalMode, setAssignModalMode] = useState("apply");
+  const [assignModalProxyIds, setAssignModalProxyIds] = useState([]);
   const [selectedConnIds, setSelectedConnIds] = useState([]);
   const wasFarmRunningRef = useRef(false);
   const [deploying, setDeploying] = useState(false);
@@ -789,6 +791,8 @@ export default function ProxyPoolsPage() {
     }
     const greenIds = greenUnusedPools.map((p) => p.id);
     setSelectedIds(greenIds);
+    setAssignModalMode("apply");
+    setAssignModalProxyIds(greenIds);
     const meta = await refreshAutoFetchMeta();
     const conns = meta?.connections || providerConnections;
     const withoutProxy = conns.filter((c) => !c.proxyPoolId).map((c) => c.id);
@@ -796,35 +800,60 @@ export default function ProxyPoolsPage() {
     setShowApplyModal(true);
   };
 
+  const handleOpenMoveModal = async (proxyIdsList) => {
+    const ids = Array.isArray(proxyIdsList) ? proxyIdsList.filter(Boolean) : [];
+    if (ids.length === 0) {
+      notify.warning("Pilih minimal 1 proxy terlebih dahulu.");
+      return;
+    }
+    setAssignModalMode("move");
+    setAssignModalProxyIds(ids);
+    const meta = await refreshAutoFetchMeta();
+    const conns = meta?.connections || providerConnections;
+    const withoutProxy = conns.filter((c) => !c.proxyPoolId).map((c) => c.id);
+    setSelectedConnIds(withoutProxy.slice(0, ids.length));
+    setShowApplyModal(true);
+  };
+
   const handleApplyGreenOneToOne = async (customConnIds = null) => {
-    const selectedGreenIds = selectedIds.filter((id) =>
-      greenUnusedPools.some((p) => p.id === id)
-    );
+    const isMove = assignModalMode === "move";
+    const targetProxyIds = isMove
+      ? assignModalProxyIds
+      : (assignModalProxyIds.length > 0
+        ? assignModalProxyIds
+        : selectedIds.filter((id) => greenUnusedPools.some((p) => p.id === id)));
+
     setBulkBusy(true);
     try {
       const res = await fetch("/api/proxy-pools/auto-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: "apply-green",
-          proxyIds: selectedGreenIds.length > 0 ? selectedGreenIds : null,
+          action: isMove ? "move" : "apply-green",
+          proxyIds: targetProxyIds.length > 0 ? targetProxyIds : null,
           connectionIds: Array.isArray(customConnIds) ? customConnIds : null,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        notify.error(data.error || "Failed to apply green proxies 1:1");
+        notify.error(data.error || (isMove ? "Gagal memindahkan proxy" : "Failed to apply green proxies 1:1"));
         return;
       }
       setShowApplyModal(false);
       await fetchProxyPools();
       await refreshAutoFetchMeta();
       clearSelection();
-      notify.success(
-        `Applied ${data.applied || 0} green proxies 1:1 (${data.unassignedConnections || 0} belum kebagian)`
-      );
+      if (isMove) {
+        notify.success(
+          `Berhasil memindahkan ${data.moved || 0} proxy ke provider tujuan`
+        );
+      } else {
+        notify.success(
+          `Applied ${data.applied || 0} green proxies 1:1 (${data.unassignedConnections || 0} belum kebagian)`
+        );
+      }
     } catch {
-      notify.error("Failed to apply green proxies 1:1");
+      notify.error(isMove ? "Gagal memindahkan proxy" : "Failed to apply green proxies 1:1");
     } finally {
       setBulkBusy(false);
     }
@@ -1204,6 +1233,9 @@ export default function ProxyPoolsPage() {
                   <Button size="sm" variant="secondary" icon="toggle_off" onClick={() => bulkSetActive(false)} disabled={bulkBusy || healthChecking}>
                     Deactivate
                   </Button>
+                  <Button size="sm" variant="secondary" icon="swap_horiz" onClick={() => handleOpenMoveModal(selectedIds)} disabled={bulkBusy || healthChecking}>
+                    Move / Assign
+                  </Button>
                   <Button size="sm" variant="secondary" icon="link_off" onClick={() => handleUnbindProxies(selectedIds)} disabled={bulkBusy || healthChecking}>
                     Unbind
                   </Button>
@@ -1296,6 +1328,14 @@ export default function ProxyPoolsPage() {
                           <td className="px-3 py-2 text-right">
                             <div className="inline-flex items-center gap-1">
                               <button
+                                onClick={() => handleOpenMoveModal([pool.id])}
+                                disabled={bulkBusy || healthChecking}
+                                className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
+                                title="Move to another provider"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">swap_horiz</span>
+                              </button>
+                              <button
                                 onClick={() => handleTest(pool.id)}
                                 disabled={testingId === pool.id}
                                 className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
@@ -1375,6 +1415,14 @@ export default function ProxyPoolsPage() {
                           <td className="px-3 py-2 text-right">
                             <div className="inline-flex items-center gap-1">
                               <button
+                                onClick={() => handleOpenMoveModal([pool.id])}
+                                disabled={bulkBusy || healthChecking}
+                                className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
+                                title="Assign to provider"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">swap_horiz</span>
+                              </button>
+                              <button
                                 onClick={() => handleTest(pool.id)}
                                 disabled={testingId === pool.id}
                                 className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
@@ -1413,12 +1461,18 @@ export default function ProxyPoolsPage() {
 
       <Modal
         isOpen={showApplyModal}
-        title={`Apply Green Proxies 1:1 (${greenUnusedPools.length} standby available)`}
+        title={
+          assignModalMode === "move"
+            ? `Move / Assign Proxy (${assignModalProxyIds.length} proxy selected)`
+            : `Apply Green Proxies 1:1 (${greenUnusedPools.length} standby available)`
+        }
         onClose={() => !bulkBusy && setShowApplyModal(false)}
       >
         <div className="flex flex-col gap-4">
           <p className="text-xs text-text-muted">
-            Pilih provider / API key / OAuth yang mau dipasangi proxy hijau 1:1. Jika jumlah proxy hijau lebih sedikit, sisanya tidak kebagian.
+            {assignModalMode === "move"
+              ? "Pilih provider / API key / OAuth tujuan. Proxy akan otomatis dilepas dari provider lama dan dipindahkan 1:1 ke provider tujuan."
+              : "Pilih provider / API key / OAuth yang mau dipasangi proxy hijau 1:1. Jika jumlah proxy hijau lebih sedikit, sisanya tidak kebagian."}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
@@ -1497,10 +1551,16 @@ export default function ProxyPoolsPage() {
             <Button
               size="sm"
               loading={bulkBusy}
-              disabled={bulkBusy || selectedConnIds.length === 0 || greenUnusedPools.length === 0}
+              disabled={
+                bulkBusy ||
+                selectedConnIds.length === 0 ||
+                (assignModalMode === "move" ? assignModalProxyIds.length === 0 : greenUnusedPools.length === 0)
+              }
               onClick={() => handleApplyGreenOneToOne(selectedConnIds)}
             >
-              Apply 1:1 ({Math.min(selectedConnIds.length, greenUnusedPools.length)})
+              {assignModalMode === "move"
+                ? `Move / Assign (${Math.min(selectedConnIds.length, assignModalProxyIds.length)})`
+                : `Apply 1:1 (${Math.min(selectedConnIds.length, greenUnusedPools.length)})`}
             </Button>
           </div>
         </div>

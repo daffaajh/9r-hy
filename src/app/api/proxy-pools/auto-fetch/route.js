@@ -5,6 +5,7 @@ import {
   BUILTIN_SOURCE_COUNT,
   farmProxies,
   getFarmProgress,
+  moveProxiesToConnections,
   runAutoHttpProxyCycle,
   unbindProxiesFromConnections,
 } from "@/lib/network/autoHttpProxy";
@@ -90,6 +91,14 @@ export async function POST(request) {
         connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : null,
       });
       return NextResponse.json(result);
+    }
+
+    if (body?.action === "move") {
+      const result = await moveProxiesToConnections({
+        proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : [],
+        connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : [],
+      });
+      return NextResponse.json(result, { status: result.ok ? 200 : 400 });
     }
 
     if (body?.action === "unbind") {

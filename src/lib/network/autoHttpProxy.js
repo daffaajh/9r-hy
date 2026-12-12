@@ -782,6 +782,92 @@ export async function unbindProxiesFromConnections({ proxyIds = null } = {}) {
   return { ok: true, unboundConnections, updatedPools };
 }
 
+/**
+ * Move / reassign specific proxy pool(s) (whether currently Used or Unused)
+ * 1:1 to selected target provider connection(s).
+ * - Unbinds each moved proxy from its previous connection (if any).
+ * - Unbinds any previous proxy on the target connection back to "unused".
+ * - Binds moved proxy 1:1 to target connection with strictProxy=true.
+ */
+export async function moveProxiesToConnections({ proxyIds = [], connectionIds = [] } = {}) {
+  if (!Array.isArray(proxyIds) || proxyIds.length === 0) {
+    return { ok: false, error: "proxyIds is required", moved: 0 };
+  }
+  if (!Array.isArray(connectionIds) || connectionIds.length === 0) {
+    return { ok: false, error: "connectionIds is required", moved: 0 };
+  }
+
+  const [existingPools, allConnections] = await Promise.all([
+    getProxyPools().catch(() => []),
+    getProviderConnections().catch(() => []),
+  ]);
+
+  const poolById = new Map(existingPools.map((p) => [p.id, p]));
+  const connById = new Map(allConnections.map((c) => [c.id, c]));
+
+  const validProxies = proxyIds.map((id) => poolById.get(id)).filter(Boolean);
+  const validConns = connectionIds.map((id) => connById.get(id)).filter(Boolean);
+
+  if (validProxies.length === 0) {
+    return { ok: false, error: "No valid proxies found", moved: 0 };
+  }
+  if (validConns.length === 0) {
+    return { ok: false, error: "No valid target connections found", moved: 0 };
+  }
+
+  const pairCount = Math.min(validProxies.length, validConns.length);
+  const movingProxyIdSet = new Set(validProxies.slice(0, pairCount).map((p) => p.id));
+
+  // 1. Detach moving proxies from any previous owner connections
+  for (const conn of allConnections) {
+    const pid = conn?.providerSpecificData?.proxyPoolId;
+    if (!pid || !movingProxyIdSet.has(pid)) continue;
+    const nextSpecific = { ...(conn.providerSpecificData || {}) };
+    delete nextSpecific.proxyPoolId;
+    delete nextSpecific.strictProxy;
+    await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific });
+    conn.providerSpecificData = nextSpecific;
+  }
+
+  // 2. Bind each moving proxy 1:1 to its target connection
+  let moved = 0;
+  for (let i = 0; i < pairCount; i++) {
+    const proxy = validProxies[i];
+    const targetConn = validConns[i];
+
+    const oldTargetPoolId = targetConn?.providerSpecificData?.proxyPoolId || null;
+    if (oldTargetPoolId && oldTargetPoolId !== proxy.id && !movingProxyIdSet.has(oldTargetPoolId)) {
+      await updateProxyPool(oldTargetPoolId, {
+        usageState: "unused",
+        boundConnectionId: null,
+        boundConnectionLabel: null,
+      }).catch(() => {});
+    }
+
+    await updateProviderConnection(targetConn.id, {
+      providerSpecificData: {
+        ...(targetConn.providerSpecificData || {}),
+        proxyPoolId: proxy.id,
+        strictProxy: true,
+      },
+    });
+    await updateProxyPool(proxy.id, {
+      usageState: "used",
+      boundConnectionId: targetConn.id,
+      boundConnectionLabel: connLabel(targetConn),
+      isActive: true,
+      strictProxy: true,
+    }).catch(() => {});
+    moved += 1;
+  }
+
+  return {
+    ok: true,
+    moved,
+    unassignedConnections: Math.max(0, validConns.length - moved),
+  };
+}
+
 export function startAutoHttpProxyScheduler() {
   if (globalThis._autoHttpProxyTimer) return;
 
