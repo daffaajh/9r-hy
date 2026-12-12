@@ -16,6 +16,18 @@ const PRIORITY_PROXY_SOURCES = [
     url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3000&country=all&ssl=yes&anonymity=all",
   },
   {
+    type: "text",
+    url: "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&timeout=5000",
+  },
+  {
+    type: "text",
+    url: "https://api.proxyscrape.com/v3/free-proxy-list/get?request=displayproxies&protocol=http&proxy_format=ipport&format=text&timeout=5000",
+  },
+  {
+    type: "text",
+    url: "https://www.proxy-list.download/api/v1/get?type=https",
+  },
+  {
     type: "geonode",
     url: "https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&protocols=https%2Chttp",
   },
@@ -25,24 +37,107 @@ const PRIORITY_PROXY_SOURCES = [
   },
   {
     type: "text",
+    url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/elliottophellia/yakumo/master/results/http/global/http_checked.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/Skillter/ProxyGather/master/proxies/working-proxies-http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/prxchk/proxy-list/main/http.txt",
+  },
+  {
+    type: "html",
+    url: "https://www.sslproxies.org/",
+  },
+  {
+    type: "html",
+    url: "https://free-proxy-list.net/",
+  },
+  {
+    type: "text",
     url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt",
+  },
+  {
+    type: "text",
+    url: "https://cdn.jsdelivr.net/gh/databay-labs/free-proxy-list/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://proxyspace.pro/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=elite",
+  },
+  {
+    type: "text",
+    url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=anonymous",
+  },
+  {
+    type: "text",
+    url: "https://www.proxy-list.download/api/v1/get?type=http&anon=elite",
+  },
+  {
+    type: "geonode",
+    url: "https://proxylist.geonode.com/api/proxy-list?limit=100&page=2&sort_by=lastChecked&sort_type=desc&protocols=https%2Chttp",
+  },
+  {
+    type: "html",
+    url: "https://www.us-proxy.org/",
+  },
+  {
+    type: "html",
+    url: "https://free-proxy-list.net/uk-proxy.html",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/aslisk/proxyhttps/main/https.txt",
   },
 ];
 
 const FALLBACK_PROXY_SOURCES = [
+  "https://spys.me/proxy.txt",
+  "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/http.txt",
+  "https://raw.githubusercontent.com/proxylist-to/proxy-list/main/http.txt",
+  "https://raw.githubusercontent.com/B4RC0DE-TM/proxy-list/main/HTTP.txt",
+  "https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/main/proxy_files/http_proxies.txt",
+  "https://raw.githubusercontent.com/zevtyardt/proxy-list/main/http.txt",
+  "https://www.proxy-list.download/api/v1/get?type=http",
+  "https://proxyspace.pro/http.txt",
+  "https://api.openproxylist.xyz/http.txt",
+  "https://cdn.jsdelivr.net/gh/databay-labs/free-proxy-list/http.txt",
+  "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt",
+  "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/https.txt",
+  "https://raw.githubusercontent.com/MuRongPIG/Proxy-Master/main/http.txt",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
   "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
   "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
-  "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt",
+  "https://raw.githubusercontent.com/mmpx12/proxy-list/main/http.txt",
   "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/http_proxies.txt",
   "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
   "https://raw.githubusercontent.com/officialputuid/KangProxy/KangProxy/http/http.txt",
   "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt",
   "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt",
+  "https://raw.githubusercontent.com/dpangestuw/Free-Proxy/main/http_proxies.txt",
+  "https://raw.githubusercontent.com/rdavydov/proxy-list/main/proxies/http.txt",
+  "https://raw.githubusercontent.com/ALIILAPRO/Proxy/main/http.txt",
+  "https://raw.githubusercontent.com/im-razvan/proxy_list/main/http.txt",
+  "https://raw.githubusercontent.com/saisuiu/Lionkings-Http-Proxys-Proxies/main/free.txt",
+  "https://raw.githubusercontent.com/almroot/proxylist/master/list.txt",
+  "https://raw.githubusercontent.com/hendrikbgr/Free-Proxy-Repo/master/proxy_list.txt",
+  "https://raw.githubusercontent.com/andigwandi/free-proxy/main/proxy_list.txt",
 ];
 
 const FARM_TEST_URL = "https://api.ipify.org";
+const FARM_TEST_METHOD = "GET";
+const FARM_TEST_TIMEOUT_MS = 6000;
 
 const IP_PORT_RE = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/;
 const AUTO_PROXY_PREFIX = "Auto HTTP ";
@@ -161,6 +256,14 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
           return [];
         }
       }
+      if (src.type === "html") {
+        const out = [];
+        const tdRe = /(\d{1,3}(?:\.\d{1,3}){3})<\/td>\s*<td>(\d{1,5})/g;
+        let m;
+        while ((m = tdRe.exec(raw)) !== null) out.push(`${m[1]}:${m[2]}`);
+        const plain = raw.match(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b/g) || [];
+        return out.concat(plain);
+      }
       return raw.split(/\r?\n/);
     })
   );
@@ -187,7 +290,8 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
     const fallbackPool = [];
     for (const text of fallbackTexts) {
       if (!text) continue;
-      for (const line of text.split(/\r?\n/)) fallbackPool.push(line);
+      const matches = text.match(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b/g) || [];
+      for (const line of matches) fallbackPool.push(line);
     }
     shuffleInPlace(fallbackPool);
     pushLines(fallbackPool.slice(0, candidateCap * 2));
@@ -203,15 +307,16 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
   let cursor = 0;
 
   const CONCURRENCY = 10;
+  const bufferTarget = targetCount + Math.min(4, Math.ceil(targetCount * 0.5));
   const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
-    while (cursor < queue.length && active.length < targetCount) {
+    while (cursor < queue.length && active.length < bufferTarget) {
       const item = queue[cursor++];
       if (!item) break;
-      const result = await testProxyUrl({ proxyUrl: item.proxyUrl, testUrl: FARM_TEST_URL, timeoutMs: 4500 });
+      const result = await testProxyUrl({ proxyUrl: item.proxyUrl, testUrl: FARM_TEST_URL, method: FARM_TEST_METHOD, timeoutMs: FARM_TEST_TIMEOUT_MS });
       tested += 1;
       if (result?.ok) {
         valid += 1;
-        if (active.length < targetCount) {
+        if (active.length < bufferTarget) {
           active.push({ ...item, elapsedMs: result.elapsedMs || 0 });
         }
       } else {
@@ -228,7 +333,7 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
   const verified = [];
   await Promise.all(
     active.map(async (item) => {
-      const recheck = await testProxyUrl({ proxyUrl: item.proxyUrl, testUrl: FARM_TEST_URL, timeoutMs: 4500 });
+      const recheck = await testProxyUrl({ proxyUrl: item.proxyUrl, testUrl: FARM_TEST_URL, method: FARM_TEST_METHOD, timeoutMs: FARM_TEST_TIMEOUT_MS });
       if (recheck?.ok) {
         verified.push({ ...item, elapsedMs: recheck.elapsedMs || item.elapsedMs || 0 });
       } else {
@@ -237,9 +342,10 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
       }
     })
   );
+  verified.sort((a, b) => (a.elapsedMs || 0) - (b.elapsedMs || 0));
   updateFarmState({ valid, lost });
 
-  return { totalCandidates: queue.length, tested, valid, lost, active: verified };
+  return { totalCandidates: queue.length, tested, valid, lost, active: verified.slice(0, targetCount) };
 }
 
 function connLabel(conn) {
@@ -296,7 +402,7 @@ export async function runAutoHttpProxyCycle({
 
         // Health check existing bound Auto HTTP proxy
         if (isAutoHttpPool(pool)) {
-          const check = await testProxyUrl({ proxyUrl: pool.proxyUrl, timeoutMs: 4500 });
+          const check = await testProxyUrl({ proxyUrl: pool.proxyUrl, testUrl: FARM_TEST_URL, method: FARM_TEST_METHOD, timeoutMs: FARM_TEST_TIMEOUT_MS });
           if (!check?.ok) {
             deadOrReplacedPoolIds.add(pool.id);
             connectionsNeedingProxy.push(conn);

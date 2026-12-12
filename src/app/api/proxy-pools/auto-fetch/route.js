@@ -42,8 +42,8 @@ export async function POST(request) {
 
     if (body?.action === "farm") {
       const result = await farmProxies({
-        targetCount: Number(body?.limit ?? 4),
-        maxCandidates: Number(body?.maxCandidates ?? 60),
+        targetCount: Number(body?.limit ?? 8),
+        maxCandidates: Number(body?.maxCandidates ?? 100),
       });
       return NextResponse.json(result);
     }

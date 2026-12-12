@@ -660,7 +660,7 @@ export default function ProxyPoolsPage() {
       const res = await fetch("/api/proxy-pools/auto-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "farm", limit: 4, maxCandidates: 60 }),
+        body: JSON.stringify({ action: "farm", limit: 8, maxCandidates: 100 }),
       });
       const data = await res.json();
       if (!res.ok) {

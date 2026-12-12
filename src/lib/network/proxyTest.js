@@ -25,7 +25,7 @@ function normalizeString(value) {
   return String(value).trim();
 }
 
-export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
+export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, method } = {}) {
   const normalizedProxyUrl = normalizeString(proxyUrl);
   if (!normalizedProxyUrl) {
     return { ok: false, status: 400, error: "proxyUrl is required" };
@@ -56,8 +56,9 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
     const timer = setTimeout(() => controller.abort(), normalizedTimeoutMs);
 
     try {
+      const reqMethod = typeof method === "string" && method.trim() ? method.trim().toUpperCase() : "HEAD";
       const res = await undiciFetch(normalizedTestUrl, {
-        method: "HEAD",
+        method: reqMethod,
         dispatcher,
         signal: controller.signal,
         headers: {
