@@ -279,42 +279,56 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   // Extract userAgent from request
   const userAgent = request?.headers?.get("user-agent") || "";
 
-  // Try all available active accounts (e.g. 12/12) until one succeeds; optional cap via MAX_ACCOUNT_ATTEMPTS env.
-  const parsedMaxAttempts = Number(process.env.MAX_ACCOUNT_ATTEMPTS);
-  const maxAccountAttempts = Number.isFinite(parsedMaxAttempts) && parsedMaxAttempts >= 1
-    ? Math.floor(parsedMaxAttempts)
-    : Infinity;
+  // Try ALL available active accounts one-by-one, up to 2 full passes (rounds).
+  // Only return an error after all accounts fail across both passes.
+  const parsedMaxRounds = Number(process.env.ACCOUNT_RETRY_ROUNDS);
+  const maxRounds = Number.isFinite(parsedMaxRounds) && parsedMaxRounds >= 1
+    ? Math.floor(parsedMaxRounds)
+    : 2;
   const parsedAttemptTimeout = Number(process.env.ACCOUNT_ATTEMPT_TIMEOUT_MS);
   const attemptTimeoutMs = Number.isFinite(parsedAttemptTimeout) && parsedAttemptTimeout >= 1000
     ? Math.floor(parsedAttemptTimeout)
     : 25000;
-  const excludeConnectionIds = new Set();
-  let attempts = 0;
+
+  let round = 1;
+  let excludeConnectionIds = new Set();
+  let triedAnyInRound = false;
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  let lastResponse = null;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
 
-    // All accounts unavailable
+    // Exhausted all available accounts in this round
     if (!credentials || credentials.allRateLimited) {
+      // If we tried at least one account and still have another retry round left, start next round
+      if (triedAnyInRound && round < maxRounds) {
+        round += 1;
+        log.warn("FALLBACK", `⇄ [${provider}/${model}] Round ${round - 1}/${maxRounds} exhausted → starting retry round ${round}/${maxRounds}`);
+        excludeConnectionIds = new Set();
+        triedAnyInRound = false;
+        continue;
+      }
+
       if (credentials?.allRateLimited) {
+        if (lastResponse) return lastResponse;
         const errorMsg = lastError || credentials.lastError || "Unavailable";
-        const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
+        const status = lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
         return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
       }
-      if (excludeConnectionIds.size === 0) {
+      if (excludeConnectionIds.size === 0 && round === 1) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
         return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
       }
-      log.warn("CHAT", "No more accounts available", { provider });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
+      log.warn("CHAT", `No more accounts available after ${round}/${maxRounds} round(s)`, { provider });
+      return lastResponse || errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
-    attempts += 1;
+    triedAnyInRound = true;
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
@@ -414,25 +428,39 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       if (quotaResetMs) resetsAtMs = quotaResetMs;
     }
 
-    // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
-    // Do not persist a modelLock_* for this path.
-    const shouldFallback = provider === "antigravity" && quotaResetMs
-      ? true
-      : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
-
-    if (shouldFallback) {
-      if (attempts >= maxAccountAttempts) {
-        log.warn("FALLBACK", `⇄ [${provider}/${model}] Max account attempts (${maxAccountAttempts}) reached → returning error (${result.status})`);
-        return result.response;
+    // Guard against virtual "noauth" providers (e.g. opencode free) or duplicate IDs looping infinitely
+    if (!credentials.connectionId || credentials.connectionId === "noauth") {
+      if (round < maxRounds) {
+        round += 1;
+        log.warn("FALLBACK", `⇄ [R${round - 1}/${maxRounds}] ${provider}/${model} (${credentials.connectionName}) FAILED (${result.status}) → RETRY ${round}/${maxRounds}`);
+        lastError = result.error || lastError;
+        lastStatus = result.status || lastStatus;
+        lastHeaders = upstreamResponseHeaders(result.response?.headers) || lastHeaders;
+        if (result.response) lastResponse = result.response;
+        continue;
       }
-      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
-      excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
-      lastHeaders = upstreamResponseHeaders(result.response?.headers);
-      continue;
+      return result.response || lastResponse || errorResponse(result.status || HTTP_STATUS.SERVICE_UNAVAILABLE, result.error || "Provider unavailable", lastHeaders);
     }
 
-    return result.response;
+    if (excludeConnectionIds.has(credentials.connectionId)) {
+      return result.response || lastResponse || errorResponse(result.status || HTTP_STATUS.SERVICE_UNAVAILABLE, result.error || "All accounts failed", lastHeaders);
+    }
+
+    // Record cooldown/error metadata on this connection (best effort),
+    // and ALWAYS rotate to the next untried account so one broken key/proxy
+    // never blocks healthy keys from being tried.
+    if (provider === "antigravity" && quotaResetMs) {
+      // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
+    } else {
+      await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs).catch(() => {});
+    }
+
+    log.warn("FALLBACK", `⇄ [R${round}/${maxRounds}] ACC:${credentials.connectionName} FAILED (${result.status}) → NEXT ACCOUNT`);
+    excludeConnectionIds.add(credentials.connectionId);
+    lastError = result.error || lastError;
+    lastStatus = result.status || lastStatus;
+    lastHeaders = upstreamResponseHeaders(result.response?.headers) || lastHeaders;
+    if (result.response) lastResponse = result.response;
+    continue;
   }
 }
