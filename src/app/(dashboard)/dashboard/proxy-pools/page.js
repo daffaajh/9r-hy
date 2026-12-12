@@ -788,7 +788,7 @@ export default function ProxyPoolsPage() {
       return;
     }
     const greenIds = greenUnusedPools.map((p) => p.id);
-    setSelectedPoolIds(greenIds);
+    setSelectedIds(greenIds);
     const meta = await refreshAutoFetchMeta();
     const conns = meta?.connections || providerConnections;
     const withoutProxy = conns.filter((c) => !c.proxyPoolId).map((c) => c.id);
