@@ -70,6 +70,10 @@ export async function createProxyPool(data) {
     testStatus: data.testStatus || "unknown",
     lastTestedAt: data.lastTestedAt || null,
     lastError: data.lastError || null,
+    elapsedMs: Number.isFinite(data.elapsedMs) ? data.elapsedMs : null,
+    usageState: data.usageState || "unused",
+    boundConnectionId: data.boundConnectionId || null,
+    boundConnectionLabel: data.boundConnectionLabel || null,
     createdAt: now,
     updatedAt: now,
   };
