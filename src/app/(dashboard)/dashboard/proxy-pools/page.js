@@ -57,6 +57,10 @@ export default function ProxyPoolsPage() {
   const [newSourceUrl, setNewSourceUrl] = useState("");
   const [newSourceType, setNewSourceType] = useState("auto");
   const [sourceBusy, setSourceBusy] = useState(false);
+  const [providerConnections, setProviderConnections] = useState([]);
+  const [showApplyModal, setShowApplyModal] = useState(false);
+  const [selectedConnIds, setSelectedConnIds] = useState([]);
+  const wasFarmRunningRef = useRef(false);
   const [deploying, setDeploying] = useState(false);
   const [testingId, setTestingId] = useState(null);
   const [selectedPoolIds, setSelectedIds] = useState([]);
@@ -115,34 +119,59 @@ export default function ProxyPoolsPage() {
     }
   }, []);
 
-  useEffect(() => {
-    fetchProxyPools();
-    fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" })
+  const refreshAutoFetchMeta = useCallback(() => {
+    return fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data) {
-          setAutoEnabled(Boolean(data.enabled));
-          setAutoLastRunAt(data.lastRunAt || null);
-          if (typeof data.builtinSourcesCount === "number") setBuiltinSourcesCount(data.builtinSourcesCount);
-          if (Array.isArray(data.customSources)) setCustomSources(data.customSources);
-          if (data.farm) setFarmState(data.farm);
+        if (!data) return null;
+        setAutoEnabled(Boolean(data.enabled));
+        setAutoLastRunAt(data.lastRunAt || null);
+        if (typeof data.builtinSourcesCount === "number") setBuiltinSourcesCount(data.builtinSourcesCount);
+        if (Array.isArray(data.customSources)) setCustomSources(data.customSources);
+        if (Array.isArray(data.connections)) setProviderConnections(data.connections);
+        if (data.farm) {
+          setFarmState(data.farm);
+          if (data.farm.running) {
+            wasFarmRunningRef.current = true;
+            setAutoFetching(true);
+          }
         }
+        return data;
       })
-      .catch(() => {});
-  }, [fetchProxyPools]);
+      .catch(() => null);
+  }, []);
+
+  useEffect(() => {
+    fetchProxyPools();
+    refreshAutoFetchMeta();
+  }, [fetchProxyPools, refreshAutoFetchMeta]);
 
   useEffect(() => {
     if (!autoFetching && !farmState?.running) return;
-    const timer = setInterval(() => {
-      fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (data?.farm) setFarmState(data.farm);
-        })
-        .catch(() => {});
-    }, 800);
+    const timer = setInterval(async () => {
+      const data = await refreshAutoFetchMeta();
+      if (data?.farm && !data.farm.running && wasFarmRunningRef.current) {
+        wasFarmRunningRef.current = false;
+        setAutoFetching(false);
+        await fetchProxyPools();
+        const r = data.farm.lastResult || {};
+        const added = r.added ?? r.farmedAdded ?? 0;
+        const bound = r.boundConnections || 0;
+        if (data.farm.phase === "error") {
+          notify.error(r.error || "Farm proxy failed");
+        } else if (added > 0 || bound > 0) {
+          notify.success(
+            `Selesai (${data.farm.elapsedSeconds || 0}s): +${added} proxy disimpan (Valid: ${data.farm.valid || 0}, Lost: ${data.farm.lost || 0}, Applied: ${bound})`
+          );
+        } else {
+          notify.warning(
+            `Selesai (${data.farm.elapsedSeconds || 0}s): Valid ${data.farm.valid || 0}, Lost ${data.farm.lost || 0}`
+          );
+        }
+      }
+    }, 1000);
     return () => clearInterval(timer);
-  }, [autoFetching, farmState?.running]);
+  }, [autoFetching, farmState?.running, refreshAutoFetchMeta, fetchProxyPools, notify]);
 
   const resetForm = () => {
     setEditingProxyPool(null);
@@ -670,6 +699,7 @@ export default function ProxyPoolsPage() {
   };
 
   const handleFarmProxies = async () => {
+    wasFarmRunningRef.current = true;
     setAutoFetching(true);
     setFarmState({ running: true, phase: "fetching", tested: 0, totalCandidates: 0, valid: 0, lost: 0, etaSeconds: 0, elapsedSeconds: 0 });
     try {
@@ -680,25 +710,24 @@ export default function ProxyPoolsPage() {
       });
       const data = await res.json();
       if (!res.ok) {
+        wasFarmRunningRef.current = false;
+        setAutoFetching(false);
         notify.error(data.error || "Farm proxy failed");
         return;
       }
-      await fetchProxyPools();
-      setAutoLastRunAt(new Date().toISOString());
-      notify.success(
-        `Farm selesai: Valid ${data.valid || 0}, Lost ${data.lost || 0}, Applied 1:1 ke ${data.boundConnections || 0} koneksi`
-      );
+      notify.info("Farm Proxy berjalan di background — hasil otomatis tersimpan ke Unused Proxies.");
     } catch (error) {
       console.log("Error farming proxies:", error);
-      notify.error("Farm proxy failed");
-    } finally {
+      wasFarmRunningRef.current = false;
       setAutoFetching(false);
+      notify.error("Farm proxy failed");
     }
   };
 
   const handleAutoFetchHttp = async (forceRotate = false) => {
+    wasFarmRunningRef.current = true;
     setAutoFetching(true);
-    setFarmState({ running: true, phase: "fetching", tested: 0, totalCandidates: 0, valid: 0, lost: 0, etaSeconds: 0 });
+    setFarmState({ running: true, phase: "fetching", tested: 0, totalCandidates: 0, valid: 0, lost: 0, etaSeconds: 0, elapsedSeconds: 0 });
     try {
       const res = await fetch("/api/proxy-pools/auto-fetch", {
         method: "POST",
@@ -707,54 +736,53 @@ export default function ProxyPoolsPage() {
       });
       const data = await res.json();
       if (!res.ok) {
-        notify.error(data.error || "Auto-fetch HTTP proxy failed");
+        wasFarmRunningRef.current = false;
+        setAutoFetching(false);
+        notify.error(data.error || "Rotate 1:1 failed");
         return;
       }
-      await fetchProxyPools();
-      setAutoLastRunAt(new Date().toISOString());
-      notify.success(
-        `1:1 Rotate: Valid ${data.valid || 0}, Lost ${data.lost || 0}, Applied to ${data.boundConnections || 0} connection(s), Deleted ${data.deleted || 0} old`
-      );
+      notify.info("Rotate 1:1 berjalan di background...");
     } catch (error) {
       console.log("Error auto-fetching HTTP proxies:", error);
-      notify.error("Auto-fetch HTTP proxy failed");
-    } finally {
+      wasFarmRunningRef.current = false;
       setAutoFetching(false);
+      notify.error("Rotate 1:1 failed");
     }
   };
 
   const handleToggleAutoHttp = async (nextEnabled) => {
-    setAutoFetching(true);
+    setAutoFetching(nextEnabled);
+    if (nextEnabled) wasFarmRunningRef.current = true;
     try {
       const res = await fetch("/api/proxy-pools/auto-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "toggle", enabled: nextEnabled, limit: 3, maxCandidates: 60 }),
+        body: JSON.stringify({ action: "toggle", enabled: nextEnabled, extraStandby: 3, maxCandidates: 120 }),
       });
       const data = await res.json();
       if (!res.ok) {
+        wasFarmRunningRef.current = false;
+        setAutoFetching(false);
         notify.error(data.error || "Failed to update Auto HTTP setting");
         return;
       }
       setAutoEnabled(Boolean(data.enabled));
       if (data.enabled) {
-        await fetchProxyPools();
-        setAutoLastRunAt(new Date().toISOString());
-        notify.success(
-          `Auto 2-Day HTTP enabled: +${data.added || 0} active, applied to ${data.boundConnections || 0} providers`
-        );
+        notify.info("Auto 2-Day HTTP diaktifkan — sedang sinkronisasi 1:1 di background.");
       } else {
+        wasFarmRunningRef.current = false;
+        setAutoFetching(false);
         notify.info("Auto 2-Day HTTP disabled");
       }
     } catch (error) {
       console.log("Error toggling Auto HTTP:", error);
-      notify.error("Failed to toggle Auto HTTP");
-    } finally {
+      wasFarmRunningRef.current = false;
       setAutoFetching(false);
+      notify.error("Failed to toggle Auto HTTP");
     }
   };
 
-  const handleSelectGreen = () => {
+  const handleSelectGreen = async () => {
     const greenIds = visiblePools
       .filter((p) => p.isActive && p.testStatus === "active")
       .map((p) => p.id);
@@ -763,10 +791,14 @@ export default function ProxyPoolsPage() {
       return;
     }
     setSelectedPoolIds(greenIds);
-    notify.info(`Selected ${greenIds.length} active (green) proxy`);
+    const meta = await refreshAutoFetchMeta();
+    const conns = meta?.connections || providerConnections;
+    const withoutProxy = conns.filter((c) => !c.proxyPoolId).map((c) => c.id);
+    setSelectedConnIds(withoutProxy.length > 0 ? withoutProxy : conns.map((c) => c.id));
+    setShowApplyModal(true);
   };
 
-  const handleApplyGreenOneToOne = async () => {
+  const handleApplyGreenOneToOne = async (customConnIds = null) => {
     const selectedGreenIds = selectedIds.filter((id) =>
       greenUnusedPools.some((p) => p.id === id)
     );
@@ -778,6 +810,7 @@ export default function ProxyPoolsPage() {
         body: JSON.stringify({
           action: "apply-green",
           proxyIds: selectedGreenIds.length > 0 ? selectedGreenIds : null,
+          connectionIds: Array.isArray(customConnIds) ? customConnIds : null,
         }),
       });
       const data = await res.json();
@@ -785,16 +818,52 @@ export default function ProxyPoolsPage() {
         notify.error(data.error || "Failed to apply green proxies 1:1");
         return;
       }
+      setShowApplyModal(false);
       await fetchProxyPools();
+      await refreshAutoFetchMeta();
       clearSelection();
       notify.success(
-        `Applied ${data.applied || 0} green proxies 1:1 (${data.unassignedConnections || 0} connections left without proxy)`
+        `Applied ${data.applied || 0} green proxies 1:1 (${data.unassignedConnections || 0} belum kebagian)`
       );
     } catch {
       notify.error("Failed to apply green proxies 1:1");
     } finally {
       setBulkBusy(false);
     }
+  };
+
+  const handleUnbindProxies = (proxyIdsArg = "all") => {
+    const isAll = proxyIdsArg === "all";
+    setConfirmState({
+      title: isAll ? "Lepas Semua Proxy" : "Lepas Proxy Terpilih",
+      message: isAll
+        ? "Lepas proxy dari semua API Key / OAuth connection? Proxy akan dipindah ke Unused."
+        : `Lepas ${proxyIdsArg.length} proxy terpilih dari API Key / OAuth connection?`,
+      onConfirm: async () => {
+        setConfirmState(null);
+        setBulkBusy(true);
+        try {
+          const res = await fetch("/api/proxy-pools/auto-fetch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "unbind", proxyIds: proxyIdsArg }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            notify.error(data.error || "Failed to unbind proxies");
+            return;
+          }
+          await fetchProxyPools();
+          await refreshAutoFetchMeta();
+          clearSelection();
+          notify.success(`Berhasil melepas proxy dari ${data.unboundConnections || 0} koneksi`);
+        } catch {
+          notify.error("Failed to unbind proxies");
+        } finally {
+          setBulkBusy(false);
+        }
+      },
+    });
   };
 
   const handleDeleteFailed = () => {
@@ -1094,10 +1163,21 @@ export default function ProxyPoolsPage() {
               <Button
                 size="sm"
                 icon="hub"
-                onClick={handleApplyGreenOneToOne}
+                onClick={() => handleApplyGreenOneToOne(null)}
                 disabled={bulkBusy || healthChecking}
               >
                 Apply Green 1:1 ({greenUnusedPools.length})
+              </Button>
+            )}
+            {usedPools.length > 0 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon="link_off"
+                onClick={() => handleUnbindProxies("all")}
+                disabled={bulkBusy || healthChecking}
+              >
+                Unbind All
               </Button>
             )}
           </div>
@@ -1125,6 +1205,9 @@ export default function ProxyPoolsPage() {
                   </Button>
                   <Button size="sm" variant="secondary" icon="toggle_off" onClick={() => bulkSetActive(false)} disabled={bulkBusy || healthChecking}>
                     Deactivate
+                  </Button>
+                  <Button size="sm" variant="secondary" icon="link_off" onClick={() => handleUnbindProxies(selectedIds)} disabled={bulkBusy || healthChecking}>
+                    Unbind
                   </Button>
                   <Button size="sm" variant="secondary" icon="delete" onClick={bulkDelete} disabled={bulkBusy || healthChecking}>
                     Delete
@@ -1329,6 +1412,82 @@ export default function ProxyPoolsPage() {
           </div>
         )}
       </Card>
+
+      <Modal
+        isOpen={showApplyModal}
+        title={`Apply Green Proxies 1:1 (${greenUnusedPools.length} standby available)`}
+        onClose={() => !bulkBusy && setShowApplyModal(false)}
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-xs text-text-muted">
+            Pilih provider / API key / OAuth yang mau dipasangi proxy hijau 1:1. Jika jumlah proxy hijau lebih sedikit, sisanya tidak kebagian.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setSelectedConnIds(providerConnections.filter((c) => !c.proxyPoolId).map((c) => c.id))}
+            >
+              Select No-Proxy ({providerConnections.filter((c) => !c.proxyPoolId).length})
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setSelectedConnIds(providerConnections.map((c) => c.id))}
+            >
+              Select All ({providerConnections.length})
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setSelectedConnIds([])}>
+              Clear
+            </Button>
+          </div>
+          <div className="max-h-64 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60">
+            {providerConnections.length === 0 ? (
+              <p className="py-6 text-center text-xs text-text-muted">No active provider connections found.</p>
+            ) : (
+              providerConnections.map((conn) => {
+                const checked = selectedConnIds.includes(conn.id);
+                return (
+                  <label
+                    key={conn.id}
+                    className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          if (e.target.checked) setSelectedConnIds((prev) => [...prev, conn.id]);
+                          else setSelectedConnIds((prev) => prev.filter((id) => id !== conn.id));
+                        }}
+                        className="size-4 rounded border-black/20 dark:border-white/20"
+                      />
+                      <span className="font-medium text-text-main truncate">{conn.provider}</span>
+                      <span className="text-text-muted truncate">({conn.name})</span>
+                    </div>
+                    <Badge variant={conn.proxyPoolId ? "info" : "default"}>
+                      {conn.proxyPoolId ? "Has Proxy" : "No Proxy"}
+                    </Badge>
+                  </label>
+                );
+              })
+            )}
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setShowApplyModal(false)} disabled={bulkBusy}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              loading={bulkBusy}
+              disabled={bulkBusy || selectedConnIds.length === 0 || greenUnusedPools.length === 0}
+              onClick={() => handleApplyGreenOneToOne(selectedConnIds)}
+            >
+              Apply 1:1 ({Math.min(selectedConnIds.length, greenUnusedPools.length)})
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         isOpen={showSourcesModal}

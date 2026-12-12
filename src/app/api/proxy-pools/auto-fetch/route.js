@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
-import { getSettings, updateSettings } from "@/lib/localDb";
+import { getProviderConnections, getSettings, updateSettings } from "@/lib/localDb";
 import {
   applyActiveProxiesOneToOne,
   BUILTIN_SOURCE_COUNT,
   farmProxies,
   getFarmProgress,
   runAutoHttpProxyCycle,
+  unbindProxiesFromConnections,
 } from "@/lib/network/autoHttpProxy";
 
 export const dynamic = "force-dynamic";
@@ -19,15 +20,29 @@ function isValidHttpUrl(str) {
   }
 }
 
-// GET /api/proxy-pools/auto-fetch - Get Auto HTTP Proxy status, custom sources, and live farm progress
+// GET /api/proxy-pools/auto-fetch - Get Auto HTTP Proxy status, custom sources, connections, and live farm progress
 export async function GET() {
   try {
-    const settings = await getSettings();
+    const [settings, connections] = await Promise.all([
+      getSettings(),
+      getProviderConnections().catch(() => []),
+    ]);
+    const activeConns = connections
+      .filter((c) => c.isActive !== false)
+      .map((c) => ({
+        id: c.id,
+        provider: c.provider,
+        name: c.name || c.email || c.id.slice(0, 8),
+        authType: c.authType || "apikey",
+        proxyPoolId: c?.providerSpecificData?.proxyPoolId || null,
+      }));
+
     return NextResponse.json({
       enabled: Boolean(settings?.autoHttpProxyEnabled),
       lastRunAt: settings?.autoHttpProxyLastRunAt || null,
       builtinSourcesCount: BUILTIN_SOURCE_COUNT,
       customSources: Array.isArray(settings?.customProxySources) ? settings.customProxySources : [],
+      connections: activeConns,
       farm: getFarmProgress(),
     });
   } catch (error) {
@@ -36,7 +51,7 @@ export async function GET() {
   }
 }
 
-// POST /api/proxy-pools/auto-fetch - Toggle 2-day auto-farm, farm proxies, apply green 1:1, or manage custom sources
+// POST /api/proxy-pools/auto-fetch - Start background farm/rotate, apply green 1:1, unbind, or manage custom sources
 export async function POST(request) {
   try {
     const body = await request.json().catch(() => ({}));
@@ -49,25 +64,37 @@ export async function POST(request) {
         return NextResponse.json({ ok: true, enabled: false });
       }
 
-      const cycle = await runAutoHttpProxyCycle({
-        forceRotate: false,
-        extraStandby: Number(body?.extraStandby ?? 3),
-        maxCandidates: Number(body?.maxCandidates ?? 120),
-      });
-      return NextResponse.json({ ...cycle, enabled: true });
+      if (!getFarmProgress().running) {
+        void runAutoHttpProxyCycle({
+          forceRotate: false,
+          extraStandby: Number(body?.extraStandby ?? 3),
+          maxCandidates: Number(body?.maxCandidates ?? 120),
+        }).catch((err) => console.warn("[AutoHttpProxy] Background toggle cycle failed:", err?.message || err));
+      }
+      return NextResponse.json({ ok: true, enabled: true, started: true, farm: getFarmProgress() });
     }
 
     if (body?.action === "farm") {
-      const result = await farmProxies({
-        targetCount: Number(body?.limit ?? 8),
-        maxCandidates: Number(body?.maxCandidates ?? 100),
-      });
-      return NextResponse.json(result);
+      if (!getFarmProgress().running) {
+        void farmProxies({
+          targetCount: Number(body?.limit ?? 8),
+          maxCandidates: Number(body?.maxCandidates ?? 100),
+        }).catch((err) => console.warn("[AutoHttpProxy] Background farm failed:", err?.message || err));
+      }
+      return NextResponse.json({ ok: true, started: true, farm: getFarmProgress() });
     }
 
     if (body?.action === "apply-green") {
       const result = await applyActiveProxiesOneToOne({
         proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : null,
+        connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : null,
+      });
+      return NextResponse.json(result);
+    }
+
+    if (body?.action === "unbind") {
+      const result = await unbindProxiesFromConnections({
+        proxyIds: body?.proxyIds === "all" || Array.isArray(body?.proxyIds) ? body.proxyIds : "all",
       });
       return NextResponse.json(result);
     }
@@ -105,13 +132,15 @@ export async function POST(request) {
       return NextResponse.json({ ok: true, customSources: next });
     }
 
-    const cycle = await runAutoHttpProxyCycle({
-      forceRotate: Boolean(body?.forceRotate),
-      extraStandby: Number(body?.extraStandby ?? 3),
-      maxCandidates: Number(body?.maxCandidates ?? 120),
-    });
+    if (!getFarmProgress().running) {
+      void runAutoHttpProxyCycle({
+        forceRotate: Boolean(body?.forceRotate),
+        extraStandby: Number(body?.extraStandby ?? 3),
+        maxCandidates: Number(body?.maxCandidates ?? 120),
+      }).catch((err) => console.warn("[AutoHttpProxy] Background rotate failed:", err?.message || err));
+    }
 
-    return NextResponse.json(cycle);
+    return NextResponse.json({ ok: true, started: true, farm: getFarmProgress() });
   } catch (error) {
     console.log("Error in auto HTTP proxy route:", error);
     return NextResponse.json({ error: "Failed to run auto HTTP proxy" }, { status: 500 });

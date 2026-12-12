@@ -594,59 +594,76 @@ export async function runAutoHttpProxyCycle({
 /**
  * Farm proxies on demand:
  * - Farms `targetCount` active proxies, re-tests/pings them,
- *   assigns 1-to-1 to any connections lacking a proxy, and stores extras in Unused standby.
+ *   and saves them directly into Unused / Standby queue.
  */
-export async function farmProxies({ targetCount = 4, maxCandidates = 60 } = {}) {
-  const existingPools = await getProxyPools().catch(() => []);
-  const excludeUrls = new Set(existingPools.map((p) => String(p.proxyUrl || "").trim().toLowerCase()));
-
-  const needed = Math.min(50, Math.max(1, Math.floor(Number(targetCount) || 4)));
-  const found = await findActiveHttpProxies({
-    limit: needed,
-    maxCandidates: Math.max(maxCandidates, needed * 10),
-    excludeUrls,
-  });
-
-  const now = new Date().toISOString();
-  const created = [];
-  for (const item of found.active) {
-    const pool = await createProxyPool({
-      name: `${AUTO_PROXY_PREFIX}${item.hostPort}`,
-      proxyUrl: item.proxyUrl,
-      noProxy: "",
-      isActive: true,
-      strictProxy: true,
-      type: "http",
-      testStatus: "active",
-      lastTestedAt: now,
-      elapsedMs: item.elapsedMs || 0,
-      usageState: "unused",
-      boundConnectionId: null,
-      boundConnectionLabel: null,
-    });
-    created.push(pool);
+export async function farmProxies({ targetCount = 8, maxCandidates = 100 } = {}) {
+  if (globalThis._autoHttpProxyInFlight) {
+    return globalThis._autoHttpProxyInFlight;
   }
 
-  // Assign 1-to-1 to connections that don't have a valid unique proxy yet
-  const cycle = await runAutoHttpProxyCycle({ forceRotate: false, extraStandby: 0, maxCandidates: 20 });
-  const result = {
-    ...cycle,
-    farmedAdded: created.length,
-    tested: found.tested,
-    valid: found.valid,
-    lost: found.lost,
-    totalCandidates: found.totalCandidates,
-  };
-  updateFarmState({ running: false, phase: "done", lastResult: result });
-  return result;
+  const task = (async () => {
+    try {
+      const existingPools = await getProxyPools().catch(() => []);
+      const excludeUrls = new Set(existingPools.map((p) => String(p.proxyUrl || "").trim().toLowerCase()));
+
+      const needed = Math.min(50, Math.max(1, Math.floor(Number(targetCount) || 8)));
+      const found = await findActiveHttpProxies({
+        limit: needed,
+        maxCandidates: Math.max(maxCandidates, needed * 10),
+        excludeUrls,
+      });
+
+      const now = new Date().toISOString();
+      const created = [];
+      for (const item of found.active) {
+        const pool = await createProxyPool({
+          name: `${AUTO_PROXY_PREFIX}${item.hostPort}`,
+          proxyUrl: item.proxyUrl,
+          noProxy: "",
+          isActive: true,
+          strictProxy: true,
+          type: "http",
+          testStatus: "active",
+          lastTestedAt: now,
+          elapsedMs: item.elapsedMs || 0,
+          usageState: "unused",
+          boundConnectionId: null,
+          boundConnectionLabel: null,
+        });
+        created.push(pool);
+      }
+
+      const result = {
+        ok: true,
+        farmedAdded: created.length,
+        added: created.length,
+        tested: found.tested,
+        valid: found.valid,
+        lost: found.lost,
+        totalCandidates: found.totalCandidates,
+      };
+      updateFarmState({ running: false, phase: "done", lastResult: result });
+      return result;
+    } catch (err) {
+      updateFarmState({ running: false, phase: "error", lastResult: { ok: false, error: err?.message || "Farm failed" } });
+      throw err;
+    }
+  })();
+
+  globalThis._autoHttpProxyInFlight = task;
+  try {
+    return await task;
+  } finally {
+    globalThis._autoHttpProxyInFlight = null;
+  }
 }
 
 /**
- * Apply existing green/active unused proxies 1:1 to active provider connections
- * that don't have a valid unique proxy yet. If there are fewer green proxies
- * than connections, assigns as many as available and stops cleanly.
+ * Apply existing green/active unused proxies 1:1 to selected (or all) active
+ * provider connections. If there are fewer green proxies than connections,
+ * assigns as many as available and stops cleanly.
  */
-export async function applyActiveProxiesOneToOne({ proxyIds = null } = {}) {
+export async function applyActiveProxiesOneToOne({ proxyIds = null, connectionIds = null } = {}) {
   const [existingPools, allConnections] = await Promise.all([
     getProxyPools().catch(() => []),
     getProviderConnections().catch(() => []),
@@ -655,6 +672,7 @@ export async function applyActiveProxiesOneToOne({ proxyIds = null } = {}) {
   const activeConnections = allConnections.filter((c) => c.isActive !== false);
   const poolById = new Map(existingPools.map((p) => [p.id, p]));
   const claimedPoolIds = new Set();
+  const connFilter = Array.isArray(connectionIds) && connectionIds.length > 0 ? new Set(connectionIds) : null;
   const connectionsNeedingProxy = [];
 
   for (const conn of activeConnections) {
@@ -662,7 +680,11 @@ export async function applyActiveProxiesOneToOne({ proxyIds = null } = {}) {
     const pool = pid ? poolById.get(pid) : null;
     if (pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id)) {
       claimedPoolIds.add(pool.id);
-    } else {
+      if (connFilter && connFilter.has(conn.id)) {
+        // Explicit re-assign requested in picker: allow replacing if desired? Keep existing healthy unless unassigned.
+        continue;
+      }
+    } else if (!connFilter || connFilter.has(conn.id)) {
       connectionsNeedingProxy.push(conn);
     }
   }
@@ -704,6 +726,47 @@ export async function applyActiveProxiesOneToOne({ proxyIds = null } = {}) {
     unassignedConnections: Math.max(0, connectionsNeedingProxy.length - applied),
     totalConnections: activeConnections.length,
   };
+}
+
+/**
+ * Unbind proxies from all (or selected) provider connections so they are
+ * detached from API key / OAuth accounts.
+ */
+export async function unbindProxiesFromConnections({ proxyIds = null } = {}) {
+  const [existingPools, allConnections] = await Promise.all([
+    getProxyPools().catch(() => []),
+    getProviderConnections().catch(() => []),
+  ]);
+
+  const unbindAll = proxyIds === "all" || !Array.isArray(proxyIds) || proxyIds.length === 0;
+  const idSet = unbindAll ? null : new Set(proxyIds);
+
+  let unboundConnections = 0;
+  for (const conn of allConnections) {
+    const pid = conn?.providerSpecificData?.proxyPoolId;
+    if (!pid) continue;
+    if (idSet && !idSet.has(pid)) continue;
+    const nextSpecific = { ...(conn.providerSpecificData || {}) };
+    delete nextSpecific.proxyPoolId;
+    delete nextSpecific.strictProxy;
+    await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific });
+    unboundConnections += 1;
+  }
+
+  let updatedPools = 0;
+  for (const pool of existingPools) {
+    if (idSet && !idSet.has(pool.id)) continue;
+    if (pool.usageState === "used" || pool.boundConnectionId) {
+      await updateProxyPool(pool.id, {
+        usageState: "unused",
+        boundConnectionId: null,
+        boundConnectionLabel: null,
+      }).catch(() => {});
+      updatedPools += 1;
+    }
+  }
+
+  return { ok: true, unboundConnections, updatedPools };
 }
 
 export function startAutoHttpProxyScheduler() {
