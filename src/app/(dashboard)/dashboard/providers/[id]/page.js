@@ -1186,9 +1186,95 @@ export default function ProviderDetailPage() {
     </Modal>
   );
 
+  const handleRunTestAll = async () => {
+    if (oneByOneRunning || connections.length === 0) return;
+
+    stopOneByOneRef.current = false;
+    setOneByOneRunning(true);
+    setOneByOneStopping(false);
+
+    const initialMap = {};
+    for (const c of connections) {
+      initialMap[c.id] = { state: "testing", error: null };
+    }
+    setOneByOneResults(initialMap);
+    setOneByOneSummary({
+      total: connections.length,
+      completed: 0,
+      passed: 0,
+      failed: 0,
+      stopped: false,
+    });
+
+    let completed = 0;
+    let passed = 0;
+    let failed = 0;
+    let cursor = 0;
+    const queue = [...connections];
+    const CONCURRENCY = 5;
+
+    const worker = async () => {
+      while (cursor < queue.length && !stopOneByOneRef.current) {
+        const connection = queue[cursor++];
+        if (!connection) break;
+        setOneByOneCurrentConnectionId(connection.id);
+        try {
+          const res = await fetch(`/api/providers/${connection.id}/test`, { method: "POST" });
+          const data = await res.json();
+          const valid = !!data.valid;
+          if (valid) passed += 1;
+          else failed += 1;
+          setOneByOneResults((prev) => ({
+            ...prev,
+            [connection.id]: {
+              state: valid ? "success" : "failed",
+              error: valid ? null : (data.error || null),
+            },
+          }));
+        } catch (error) {
+          failed += 1;
+          setOneByOneResults((prev) => ({
+            ...prev,
+            [connection.id]: {
+              state: "failed",
+              error: error?.message || "Test failed",
+            },
+          }));
+        } finally {
+          completed += 1;
+          setOneByOneSummary({
+            total: connections.length,
+            completed,
+            passed,
+            failed,
+            stopped: stopOneByOneRef.current,
+          });
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
+      await fetchConnections();
+    } finally {
+      setOneByOneCurrentConnectionId(null);
+      setOneByOneRunning(false);
+      setOneByOneStopping(false);
+      stopOneByOneRef.current = false;
+    }
+  };
+
   const handleTestModel = async (modelId) => {
     if (testingModelIds.has(modelId)) return;
     setTestingModelIds((prev) => new Set(prev).add(modelId));
+    const activeIds = connections.filter((c) => c.isActive !== false).map((c) => c.id);
+    if (activeIds.length > 0) {
+      setOneByOneResults((prev) => {
+        const next = { ...prev };
+        for (const id of activeIds) next[id] = { state: "testing", error: null };
+        return next;
+      });
+    }
     try {
       const res = await fetch("/api/models/test", {
         method: "POST",
@@ -1198,9 +1284,26 @@ export default function ProviderDetailPage() {
       const data = await res.json();
       setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
       setModelsTestError(data.ok ? "" : (data.error || "Model not reachable"));
+      await fetchConnections();
+      if (activeIds.length > 0) {
+        setOneByOneResults((prev) => {
+          const next = { ...prev };
+          for (const id of activeIds) {
+            next[id] = { state: data.ok ? "success" : "failed", error: data.ok ? null : (data.error || null) };
+          }
+          return next;
+        });
+      }
     } catch {
       setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
       setModelsTestError("Network error");
+      if (activeIds.length > 0) {
+        setOneByOneResults((prev) => {
+          const next = { ...prev };
+          for (const id of activeIds) next[id] = { state: "failed", error: "Network error" };
+          return next;
+        });
+      }
     } finally {
       setTestingModelIds((prev) => { const n = new Set(prev); n.delete(modelId); return n; });
     }
@@ -1597,6 +1700,15 @@ export default function ProviderDetailPage() {
                       Delete Selected ({selectedConnectionIds.length})
                     </Button>
                   )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="checklist"
+                    onClick={handleRunTestAll}
+                    disabled={oneByOneRunning}
+                  >
+                    {oneByOneRunning ? "Testing..." : "Test All"}
+                  </Button>
                   <Button
                     size="sm"
                     variant="secondary"

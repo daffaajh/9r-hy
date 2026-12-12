@@ -288,7 +288,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const parsedAttemptTimeout = Number(process.env.ACCOUNT_ATTEMPT_TIMEOUT_MS);
   const attemptTimeoutMs = Number.isFinite(parsedAttemptTimeout) && parsedAttemptTimeout >= 1000
     ? Math.floor(parsedAttemptTimeout)
-    : 25000;
+    : 8000;
 
   let round = 1;
   let excludeConnectionIds = new Set();
@@ -299,7 +299,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastResponse = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model,
+      ignoreModelLock: round > 1,
+    });
 
     // Exhausted all available accounts in this round
     if (!credentials || credentials.allRateLimited) {
