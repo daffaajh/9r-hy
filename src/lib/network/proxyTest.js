@@ -83,7 +83,7 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs } = {}) {
     }
   } finally {
     try {
-      await dispatcher?.close?.();
+      await dispatcher?.destroy?.();
     } catch {
       // ignore
     }

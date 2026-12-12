@@ -10,16 +10,92 @@ import {
 } from "@/lib/localDb";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 
-const PUBLIC_HTTP_PROXY_SOURCES = [
-  "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=all&anonymity=all",
+const PRIORITY_PROXY_SOURCES = [
+  {
+    type: "text",
+    url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3000&country=all&ssl=yes&anonymity=all",
+  },
+  {
+    type: "geonode",
+    url: "https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&protocols=https%2Chttp",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt",
+  },
+];
+
+const FALLBACK_PROXY_SOURCES = [
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+  "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+  "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+  "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt",
+  "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/http_proxies.txt",
+  "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+  "https://raw.githubusercontent.com/officialputuid/KangProxy/KangProxy/http/http.txt",
+  "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt",
+  "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt",
 ];
+
+const FARM_TEST_URL = "https://api.ipify.org";
 
 const IP_PORT_RE = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/;
 const AUTO_PROXY_PREFIX = "Auto HTTP ";
 const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
 const HEALTH_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+
+function defaultFarmState() {
+  return {
+    running: false,
+    phase: "idle",
+    startedAt: null,
+    totalCandidates: 0,
+    tested: 0,
+    valid: 0,
+    lost: 0,
+    targetNeeded: 0,
+    etaSeconds: 0,
+    elapsedSeconds: 0,
+    lastResult: null,
+  };
+}
+
+export function getFarmProgress() {
+  if (!globalThis._proxyFarmState) {
+    globalThis._proxyFarmState = defaultFarmState();
+  }
+  const cur = globalThis._proxyFarmState;
+  if (cur.running && cur.startedAt) {
+    return {
+      ...cur,
+      elapsedSeconds: Math.max(0, Math.round((Date.now() - cur.startedAt) / 1000)),
+    };
+  }
+  return { ...cur };
+}
+
+function updateFarmState(patch) {
+  const cur = getFarmProgress();
+  const next = { ...cur, ...patch };
+  if (next.startedAt) {
+    next.elapsedSeconds = Math.max(0, Math.round((Date.now() - next.startedAt) / 1000));
+  }
+  if (next.running && next.startedAt && next.tested > 0 && next.totalCandidates > next.tested) {
+    const elapsedSec = (Date.now() - next.startedAt) / 1000;
+    const rate = next.tested / Math.max(0.5, elapsedSec);
+    const remainingCandidates = Math.max(0, next.totalCandidates - next.tested);
+    next.etaSeconds = Math.max(1, Math.round(remainingCandidates / Math.max(0.1, rate)));
+  } else if (!next.running) {
+    next.etaSeconds = 0;
+  }
+  globalThis._proxyFarmState = next;
+  return next;
+}
 
 function isAutoHttpPool(pool) {
   return pool?.type === "http" && typeof pool?.name === "string" && pool.name.startsWith(AUTO_PROXY_PREFIX);
@@ -56,18 +132,45 @@ function shuffleInPlace(arr) {
   return arr;
 }
 
-export async function findActiveHttpProxies({ limit = 3, maxCandidates = 60, excludeUrls = new Set() } = {}) {
-  const targetCount = Math.min(20, Math.max(1, Math.floor(Number(limit) || 3)));
-  const candidateCap = Math.min(120, Math.max(10, Math.floor(Number(maxCandidates) || 60)));
+export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, excludeUrls = new Set() } = {}) {
+  const targetCount = Math.min(50, Math.max(1, Math.floor(Number(limit) || 10)));
+  const candidateCap = Math.min(200, Math.max(20, Math.floor(Number(maxCandidates) || 100)));
 
-  const texts = await Promise.all(PUBLIC_HTTP_PROXY_SOURCES.map((src) => fetchSourceText(src)));
+  updateFarmState({
+    running: true,
+    phase: "fetching",
+    startedAt: Date.now(),
+    totalCandidates: 0,
+    tested: 0,
+    valid: 0,
+    lost: 0,
+    targetNeeded: targetCount,
+    etaSeconds: 0,
+  });
+
+  const priorityTexts = await Promise.all(
+    PRIORITY_PROXY_SOURCES.map(async (src) => {
+      const raw = await fetchSourceText(src.url);
+      if (!raw) return [];
+      if (src.type === "geonode") {
+        try {
+          const parsed = JSON.parse(raw);
+          const rows = Array.isArray(parsed?.data) ? parsed.data : [];
+          return rows.map((r) => `${r.ip}:${r.port}`);
+        } catch {
+          return [];
+        }
+      }
+      return raw.split(/\r?\n/);
+    })
+  );
+
   const candidates = [];
   const seen = new Set();
 
-  for (const text of texts) {
-    if (!text) continue;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const cleaned = rawLine.trim().replace(/^https?:\/\//i, "");
+  const pushLines = (lines) => {
+    for (const rawLine of lines) {
+      const cleaned = String(rawLine || "").trim().replace(/^https?:\/\//i, "");
       if (!isValidIpPort(cleaned)) continue;
       const proxyUrl = `http://${cleaned}`;
       const key = proxyUrl.toLowerCase();
@@ -75,153 +178,279 @@ export async function findActiveHttpProxies({ limit = 3, maxCandidates = 60, exc
       seen.add(key);
       candidates.push({ hostPort: cleaned, proxyUrl });
     }
+  };
+
+  for (const lines of priorityTexts) pushLines(lines);
+
+  if (candidates.length < candidateCap) {
+    const fallbackTexts = await Promise.all(FALLBACK_PROXY_SOURCES.map((src) => fetchSourceText(src)));
+    const fallbackPool = [];
+    for (const text of fallbackTexts) {
+      if (!text) continue;
+      for (const line of text.split(/\r?\n/)) fallbackPool.push(line);
+    }
+    shuffleInPlace(fallbackPool);
+    pushLines(fallbackPool.slice(0, candidateCap * 2));
   }
 
-  shuffleInPlace(candidates);
   const queue = candidates.slice(0, candidateCap);
+  updateFarmState({ phase: "testing", totalCandidates: queue.length });
+
   const active = [];
   let tested = 0;
+  let valid = 0;
+  let lost = 0;
   let cursor = 0;
 
-  const CONCURRENCY = 8;
+  const CONCURRENCY = 10;
   const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
     while (cursor < queue.length && active.length < targetCount) {
       const item = queue[cursor++];
       if (!item) break;
+      const result = await testProxyUrl({ proxyUrl: item.proxyUrl, testUrl: FARM_TEST_URL, timeoutMs: 4500 });
       tested += 1;
-      const result = await testProxyUrl({ proxyUrl: item.proxyUrl, timeoutMs: 5000 });
-      if (result?.ok && active.length < targetCount) {
-        active.push({ ...item, elapsedMs: result.elapsedMs || 0 });
+      if (result?.ok) {
+        valid += 1;
+        if (active.length < targetCount) {
+          active.push({ ...item, elapsedMs: result.elapsedMs || 0 });
+        }
+      } else {
+        lost += 1;
       }
+      updateFarmState({ tested, valid, lost });
     }
   });
 
   await Promise.all(workers);
-  return { totalCandidates: candidates.length, tested, active };
+
+  // Re-test & ping all valid candidates before applying/saving
+  updateFarmState({ phase: "verifying" });
+  const verified = [];
+  await Promise.all(
+    active.map(async (item) => {
+      const recheck = await testProxyUrl({ proxyUrl: item.proxyUrl, testUrl: FARM_TEST_URL, timeoutMs: 4500 });
+      if (recheck?.ok) {
+        verified.push({ ...item, elapsedMs: recheck.elapsedMs || item.elapsedMs || 0 });
+      } else {
+        valid = Math.max(0, valid - 1);
+        lost += 1;
+      }
+    })
+  );
+  updateFarmState({ valid, lost });
+
+  return { totalCandidates: queue.length, tested, valid, lost, active: verified };
 }
 
-async function bindProxyToConnections(connections, proxyPoolId, onlyMatchingIds = null) {
-  let bound = 0;
-  for (const conn of connections) {
-    if (!conn?.id) continue;
-    const currentPoolId = conn?.providerSpecificData?.proxyPoolId || null;
-    if (onlyMatchingIds && currentPoolId && !onlyMatchingIds.has(currentPoolId)) {
-      continue;
-    }
-    if (currentPoolId === proxyPoolId) continue;
-    await updateProviderConnection(conn.id, {
-      providerSpecificData: {
-        ...(conn.providerSpecificData || {}),
-        proxyPoolId,
-      },
-    });
-    bound += 1;
-  }
-  return bound;
+function connLabel(conn) {
+  return `${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 6)})`;
 }
 
 /**
- * Run an Auto HTTP Proxy cycle:
- * - Creates fresh active HTTP proxies when none exist, on 2-day rotation (`forceRotate`),
- *   or when existing Auto HTTP proxies fail health check.
- * - Automatically binds the active proxy to all provider connections (API key / OAuth / etc.).
+ * Run 1-to-1 Auto HTTP Proxy Cycle:
+ * - Ensures every active provider connection (API key / OAuth) gets its OWN unique proxy (1:1).
+ * - Never reuses a proxy already marked "used" on another connection.
+ * - Re-tests & pings proxies before applying.
+ * - Leaves excess valid proxies in "unused" standby queue.
  * - Permanently deletes dead or replaced Auto HTTP proxies.
  */
-export async function runAutoHttpProxyCycle({ forceRotate = false, targetCount = 3, maxCandidates = 60 } = {}) {
+export async function runAutoHttpProxyCycle({
+  forceRotate = false,
+  extraStandby = 3,
+  maxCandidates = 120,
+} = {}) {
   if (globalThis._autoHttpProxyInFlight) {
     return globalThis._autoHttpProxyInFlight;
   }
 
   const task = (async () => {
-    const [existingPools, connections] = await Promise.all([
-      getProxyPools().catch(() => []),
-      getProviderConnections().catch(() => []),
-    ]);
+    try {
+      const [existingPools, allConnections] = await Promise.all([
+        getProxyPools().catch(() => []),
+        getProviderConnections().catch(() => []),
+      ]);
 
-    const autoPools = existingPools.filter(isAutoHttpPool);
-    const excludeUrls = new Set(existingPools.map((p) => String(p.proxyUrl || "").trim().toLowerCase()));
+      const activeConnections = allConnections.filter((c) => c.isActive !== false);
+      const poolById = new Map(existingPools.map((p) => [p.id, p]));
+      const excludeUrls = new Set(existingPools.map((p) => String(p.proxyUrl || "").trim().toLowerCase()));
 
-    let deadAutoPools = [];
-    let liveAutoPools = [];
+      // Track 1-to-1 ownership: only 1 connection can keep a given proxyPoolId.
+      const claimedPoolIds = new Set();
+      const connectionsNeedingProxy = [];
+      const deadOrReplacedPoolIds = new Set();
 
-    if (!forceRotate && autoPools.length > 0) {
-      const checks = await Promise.all(
-        autoPools.map(async (pool) => ({
-          pool,
-          ok: Boolean((await testProxyUrl({ proxyUrl: pool.proxyUrl, timeoutMs: 5000 }))?.ok),
-        }))
-      );
-      for (const item of checks) {
-        if (item.ok) liveAutoPools.push(item.pool);
-        else deadAutoPools.push(item.pool);
+      for (const conn of activeConnections) {
+        const pid = conn?.providerSpecificData?.proxyPoolId || null;
+        const pool = pid ? poolById.get(pid) : null;
+
+        if (forceRotate) {
+          if (pool && isAutoHttpPool(pool)) deadOrReplacedPoolIds.add(pool.id);
+          connectionsNeedingProxy.push(conn);
+          continue;
+        }
+
+        if (!pool || claimedPoolIds.has(pool.id)) {
+          connectionsNeedingProxy.push(conn);
+          continue;
+        }
+
+        // Health check existing bound Auto HTTP proxy
+        if (isAutoHttpPool(pool)) {
+          const check = await testProxyUrl({ proxyUrl: pool.proxyUrl, timeoutMs: 4500 });
+          if (!check?.ok) {
+            deadOrReplacedPoolIds.add(pool.id);
+            connectionsNeedingProxy.push(conn);
+            continue;
+          }
+          await updateProxyPool(pool.id, {
+            testStatus: "active",
+            isActive: true,
+            elapsedMs: check.elapsedMs || 0,
+            lastTestedAt: new Date().toISOString(),
+            lastError: null,
+            usageState: "used",
+            boundConnectionId: conn.id,
+            boundConnectionLabel: connLabel(conn),
+          }).catch(() => {});
+          claimedPoolIds.add(pool.id);
+        } else if (pool.isActive && pool.testStatus !== "error") {
+          claimedPoolIds.add(pool.id);
+        } else {
+          connectionsNeedingProxy.push(conn);
+        }
       }
-    } else if (forceRotate) {
-      // On 2-day rotation, all previous Auto HTTP proxies are marked for replacement & permanent deletion.
-      deadAutoPools = [...autoPools];
-    }
 
-    const needFresh = liveAutoPools.length === 0 || deadAutoPools.length > 0;
-    const createdPools = [];
-    let tested = 0;
-    let totalCandidates = 0;
+      // Collect unused standby HTTP proxies (not bound and not previously marked used)
+      const standbyPools = [];
+      for (const pool of existingPools) {
+        if (claimedPoolIds.has(pool.id) || deadOrReplacedPoolIds.has(pool.id)) continue;
+        if (pool.type !== "http" || pool.usageState === "used") continue;
+        if (!pool.isActive || pool.testStatus === "error") {
+          if (isAutoHttpPool(pool)) deadOrReplacedPoolIds.add(pool.id);
+          continue;
+        }
+        standbyPools.push(pool);
+      }
 
-    if (needFresh) {
-      const want = liveAutoPools.length === 0 ? targetCount : deadAutoPools.length;
-      const found = await findActiveHttpProxies({ limit: want, maxCandidates, excludeUrls });
-      tested = found.tested;
-      totalCandidates = found.totalCandidates;
+      // Re-test standby proxies before using them
+      const verifiedStandby = [];
+      for (const pool of standbyPools) {
+        const check = await testProxyUrl({ proxyUrl: pool.proxyUrl, timeoutMs: 4500 });
+        if (check?.ok) {
+          await updateProxyPool(pool.id, {
+            testStatus: "active",
+            isActive: true,
+            elapsedMs: check.elapsedMs || 0,
+            lastTestedAt: new Date().toISOString(),
+            lastError: null,
+          }).catch(() => {});
+          verifiedStandby.push({ ...pool, elapsedMs: check.elapsedMs || 0 });
+        } else if (isAutoHttpPool(pool)) {
+          deadOrReplacedPoolIds.add(pool.id);
+        }
+      }
 
-      const now = new Date().toISOString();
-      for (const item of found.active) {
-        const created = await createProxyPool({
-          name: `${AUTO_PROXY_PREFIX}${item.hostPort}`,
-          proxyUrl: item.proxyUrl,
-          noProxy: "",
-          isActive: true,
-          strictProxy: false,
-          type: "http",
+      const neededForConns = connectionsNeedingProxy.length;
+      const desiredTotal = neededForConns + Math.max(0, extraStandby);
+      const deficit = Math.max(0, desiredTotal - verifiedStandby.length);
+
+      let farmStats = { totalCandidates: 0, tested: 0, valid: 0, lost: 0 };
+      const newlyCreated = [];
+
+      if (deficit > 0) {
+        const found = await findActiveHttpProxies({
+          limit: deficit,
+          maxCandidates: Math.max(maxCandidates, deficit * 10),
+          excludeUrls,
         });
-        await updateProxyPool(created.id, {
-          testStatus: "active",
-          lastTestedAt: now,
-          lastError: null,
-          isActive: true,
-        }).catch(() => {});
-        createdPools.push({ ...created, testStatus: "active", elapsedMs: item.elapsedMs });
+        farmStats = {
+          totalCandidates: found.totalCandidates,
+          tested: found.tested,
+          valid: found.valid,
+          lost: found.lost,
+        };
+        const now = new Date().toISOString();
+        for (const item of found.active) {
+          const created = await createProxyPool({
+            name: `${AUTO_PROXY_PREFIX}${item.hostPort}`,
+            proxyUrl: item.proxyUrl,
+            noProxy: "",
+            isActive: true,
+            strictProxy: false,
+            type: "http",
+            testStatus: "active",
+            lastTestedAt: now,
+            elapsedMs: item.elapsedMs || 0,
+            usageState: "unused",
+            boundConnectionId: null,
+            boundConnectionLabel: null,
+          });
+          newlyCreated.push(created);
+        }
       }
-    }
 
-    const availablePool = createdPools[0] || liveAutoPools[0] || null;
-    let boundConnections = 0;
-    let deletedCount = 0;
+      updateFarmState({ phase: "applying" });
+      const readyQueue = [...verifiedStandby, ...newlyCreated];
+      let boundConnections = 0;
 
-    if (availablePool) {
-      const deadIds = deadAutoPools.length > 0 ? new Set(deadAutoPools.map((p) => p.id)) : null;
-      // Apply to connections that used a replaced/dead proxy, or to all connections when rotating/initializing.
-      const onlyMatching = (!forceRotate && liveAutoPools.length > 0 && deadIds) ? deadIds : null;
-      boundConnections = await bindProxyToConnections(connections, availablePool.id, onlyMatching);
+      for (const conn of connectionsNeedingProxy) {
+        const proxy = readyQueue.shift();
+        if (!proxy) break;
 
-      for (const oldPool of deadAutoPools) {
-        const ok = await deleteProxyPool(oldPool.id).catch(() => false);
+        await updateProviderConnection(conn.id, {
+          providerSpecificData: {
+            ...(conn.providerSpecificData || {}),
+            proxyPoolId: proxy.id,
+          },
+        });
+        await updateProxyPool(proxy.id, {
+          usageState: "used",
+          boundConnectionId: conn.id,
+          boundConnectionLabel: connLabel(conn),
+          isActive: true,
+          testStatus: "active",
+        }).catch(() => {});
+        boundConnections += 1;
+      }
+
+      // Unbind any connections still pointing to dead/deleted pools if no replacement was left
+      for (const conn of activeConnections) {
+        const pid = conn?.providerSpecificData?.proxyPoolId;
+        if (pid && deadOrReplacedPoolIds.has(pid)) {
+          const nextSpecific = { ...(conn.providerSpecificData || {}) };
+          delete nextSpecific.proxyPoolId;
+          await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific }).catch(() => {});
+        }
+      }
+
+      let deletedCount = 0;
+      for (const oldId of deadOrReplacedPoolIds) {
+        const ok = await deleteProxyPool(oldId).catch(() => false);
         if (ok) deletedCount += 1;
       }
-    }
 
-    const nowIso = new Date().toISOString();
-    if (forceRotate || createdPools.length > 0) {
-      await updateSettings({ autoHttpProxyLastRunAt: nowIso }).catch(() => {});
-    }
+      const nowIso = new Date().toISOString();
+      if (forceRotate || newlyCreated.length > 0 || boundConnections > 0) {
+        await updateSettings({ autoHttpProxyLastRunAt: nowIso }).catch(() => {});
+      }
 
-    return {
-      ok: Boolean(availablePool),
-      candidates: totalCandidates,
-      tested,
-      added: createdPools.length,
-      deleted: deletedCount,
-      boundConnections,
-      proxies: createdPools,
-      activeProxyId: availablePool?.id || null,
-    };
+      const result = {
+        ok: true,
+        totalConnections: activeConnections.length,
+        neededForConnections: neededForConns,
+        boundConnections,
+        added: newlyCreated.length,
+        standbyRemaining: readyQueue.length,
+        deleted: deletedCount,
+        ...farmStats,
+      };
+
+      updateFarmState({ running: false, phase: "done", lastResult: result });
+      return result;
+    } catch (err) {
+      updateFarmState({ running: false, phase: "error" });
+      throw err;
+    }
   })();
 
   globalThis._autoHttpProxyInFlight = task;
@@ -230,6 +459,56 @@ export async function runAutoHttpProxyCycle({ forceRotate = false, targetCount =
   } finally {
     globalThis._autoHttpProxyInFlight = null;
   }
+}
+
+/**
+ * Farm proxies on demand:
+ * - Farms `targetCount` active proxies, re-tests/pings them,
+ *   assigns 1-to-1 to any connections lacking a proxy, and stores extras in Unused standby.
+ */
+export async function farmProxies({ targetCount = 4, maxCandidates = 60 } = {}) {
+  const existingPools = await getProxyPools().catch(() => []);
+  const excludeUrls = new Set(existingPools.map((p) => String(p.proxyUrl || "").trim().toLowerCase()));
+
+  const needed = Math.min(50, Math.max(1, Math.floor(Number(targetCount) || 4)));
+  const found = await findActiveHttpProxies({
+    limit: needed,
+    maxCandidates: Math.max(maxCandidates, needed * 10),
+    excludeUrls,
+  });
+
+  const now = new Date().toISOString();
+  const created = [];
+  for (const item of found.active) {
+    const pool = await createProxyPool({
+      name: `${AUTO_PROXY_PREFIX}${item.hostPort}`,
+      proxyUrl: item.proxyUrl,
+      noProxy: "",
+      isActive: true,
+      strictProxy: false,
+      type: "http",
+      testStatus: "active",
+      lastTestedAt: now,
+      elapsedMs: item.elapsedMs || 0,
+      usageState: "unused",
+      boundConnectionId: null,
+      boundConnectionLabel: null,
+    });
+    created.push(pool);
+  }
+
+  // Assign 1-to-1 to connections that don't have a valid unique proxy yet
+  const cycle = await runAutoHttpProxyCycle({ forceRotate: false, extraStandby: 0, maxCandidates: 20 });
+  const result = {
+    ...cycle,
+    farmedAdded: created.length,
+    tested: found.tested,
+    valid: found.valid,
+    lost: found.lost,
+    totalCandidates: found.totalCandidates,
+  };
+  updateFarmState({ running: false, phase: "done", lastResult: result });
+  return result;
 }
 
 export function startAutoHttpProxyScheduler() {
@@ -241,7 +520,7 @@ export function startAutoHttpProxyScheduler() {
       if (!settings?.autoHttpProxyEnabled) return;
       const lastRunMs = settings.autoHttpProxyLastRunAt ? Date.parse(settings.autoHttpProxyLastRunAt) : 0;
       const dueForTwoDayRotation = !Number.isFinite(lastRunMs) || lastRunMs <= 0 || (Date.now() - lastRunMs >= TWO_DAYS_MS);
-      await runAutoHttpProxyCycle({ forceRotate: dueForTwoDayRotation, targetCount: 3 });
+      await runAutoHttpProxyCycle({ forceRotate: dueForTwoDayRotation, extraStandby: 3 });
     } catch (err) {
       console.warn("[AutoHttpProxy] Scheduler tick failed:", err?.message || err);
     }

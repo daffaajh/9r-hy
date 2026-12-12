@@ -3,6 +3,7 @@ import {
   deleteProxyPool,
   getProviderConnections,
   getProxyPoolById,
+  updateProviderConnection,
   updateProxyPool,
 } from "@/models";
 
@@ -91,7 +92,7 @@ export async function PUT(request, { params }) {
   }
 }
 
-// DELETE /api/proxy-pools/[id] - Delete proxy pool
+// DELETE /api/proxy-pools/[id] - Force-unbind from any connections and delete proxy pool
 export async function DELETE(request, { params }) {
   try {
     const { id } = await params;
@@ -102,20 +103,17 @@ export async function DELETE(request, { params }) {
     }
 
     const connections = await getProviderConnections();
-    const boundConnectionCount = countBoundConnections(connections, id);
-
-    if (boundConnectionCount > 0) {
-      return NextResponse.json(
-        {
-          error: "Proxy pool is currently in use",
-          boundConnectionCount,
-        },
-        { status: 409 }
-      );
+    let unboundConnections = 0;
+    for (const conn of connections) {
+      if (conn?.providerSpecificData?.proxyPoolId !== id) continue;
+      const nextSpecific = { ...(conn.providerSpecificData || {}) };
+      delete nextSpecific.proxyPoolId;
+      await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific });
+      unboundConnections += 1;
     }
 
     await deleteProxyPool(id);
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, unboundConnections });
   } catch (error) {
     console.log("Error deleting proxy pool:", error);
     return NextResponse.json({ error: "Failed to delete proxy pool" }, { status: 500 });

@@ -35,7 +35,12 @@ function buildUsageMap(connections = []) {
     const proxyPoolId = connection?.providerSpecificData?.proxyPoolId;
     if (!proxyPoolId) continue;
 
-    usageMap.set(proxyPoolId, (usageMap.get(proxyPoolId) || 0) + 1);
+    if (!usageMap.has(proxyPoolId)) usageMap.set(proxyPoolId, []);
+    usageMap.get(proxyPoolId).push({
+      id: connection.id,
+      provider: connection.provider,
+      name: connection.name || connection.email || connection.id.slice(0, 8),
+    });
   }
 
   return usageMap;
@@ -62,10 +67,17 @@ export async function GET(request) {
     const connections = await getProviderConnections();
     const usageMap = buildUsageMap(connections);
 
-    const enrichedProxyPools = proxyPools.map((pool) => ({
-      ...pool,
-      boundConnectionCount: usageMap.get(pool.id) || 0,
-    }));
+    const enrichedProxyPools = proxyPools.map((pool) => {
+      const boundConnections = usageMap.get(pool.id) || [];
+      const boundConnectionCount = boundConnections.length;
+      const usageState = boundConnectionCount > 0 || pool.usageState === "used" ? "used" : "unused";
+      return {
+        ...pool,
+        boundConnectionCount,
+        boundConnections,
+        usageState,
+      };
+    });
 
     return NextResponse.json({ proxyPools: enrichedProxyPools });
   } catch (error) {

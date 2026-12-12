@@ -1,4 +1,6 @@
 import https from "https";
+import fs from "node:fs";
+import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import pkg from "../../../../package.json" with { type: "json" };
@@ -14,7 +16,7 @@ function fetchRemotePackageVersion() {
   return new Promise((resolve) => {
     const req = https.get(
       `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/package.json`,
-      { timeout: 4000 },
+      { timeout: 2500 },
       (res) => {
         if (res.statusCode !== 200) {
           res.resume();
@@ -48,12 +50,13 @@ function compareVersions(a, b) {
 }
 
 async function getBehindCommitCount() {
+  if (!fs.existsSync(path.join(process.cwd(), ".git"))) return 0;
   try {
-    await execFileAsync("git", ["fetch", "origin", GITHUB_BRANCH, "--quiet"], { timeout: 6000 });
+    await execFileAsync("git", ["fetch", "origin", GITHUB_BRANCH, "--quiet"], { timeout: 4000 });
     const { stdout } = await execFileAsync(
       "git",
       ["rev-list", "--count", `HEAD..origin/${GITHUB_BRANCH}`],
-      { timeout: 4000 }
+      { timeout: 3000 }
     );
     const count = Number(stdout.trim());
     return Number.isFinite(count) ? count : 0;

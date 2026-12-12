@@ -50,6 +50,7 @@ export default function ProxyPoolsPage() {
   const [autoFetching, setAutoFetching] = useState(false);
   const [autoEnabled, setAutoEnabled] = useState(false);
   const [autoLastRunAt, setAutoLastRunAt] = useState(null);
+  const [farmState, setFarmState] = useState(null);
   const [deploying, setDeploying] = useState(false);
   const [testingId, setTestingId] = useState(null);
   const [selectedPoolIds, setSelectedIds] = useState([]);
@@ -62,6 +63,14 @@ export default function ProxyPoolsPage() {
   const selectionAnchorRef = useRef(null);
   const notify = useNotificationStore();
   const visiblePools = useMemo(() => filterProxyPools(proxyPools, statusFilter), [proxyPools, statusFilter]);
+  const usedPools = useMemo(
+    () => visiblePools.filter((p) => p.usageState === "used" || (p.boundConnectionCount || 0) > 0),
+    [visiblePools]
+  );
+  const unusedPools = useMemo(
+    () => visiblePools.filter((p) => p.usageState !== "used" && (p.boundConnectionCount || 0) === 0),
+    [visiblePools]
+  );
   const selectedIds = getVisibleProxyPoolSelection(visiblePools, selectedPoolIds);
   const visiblePoolsRef = useRef([]);
   useEffect(() => { visiblePoolsRef.current = visiblePools; }, [visiblePools]);
@@ -100,10 +109,24 @@ export default function ProxyPoolsPage() {
         if (data) {
           setAutoEnabled(Boolean(data.enabled));
           setAutoLastRunAt(data.lastRunAt || null);
+          if (data.farm) setFarmState(data.farm);
         }
       })
       .catch(() => {});
   }, [fetchProxyPools]);
+
+  useEffect(() => {
+    if (!autoFetching && !farmState?.running) return;
+    const timer = setInterval(() => {
+      fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.farm) setFarmState(data.farm);
+        })
+        .catch(() => {});
+    }, 800);
+    return () => clearInterval(timer);
+  }, [autoFetching, farmState?.running]);
 
   const resetForm = () => {
     setEditingProxyPool(null);
@@ -162,25 +185,29 @@ export default function ProxyPoolsPage() {
   };
 
   const handleDelete = async (proxyPool) => {
+    const isUsed = proxyPool.usageState === "used" || (proxyPool.boundConnectionCount || 0) > 0;
     setConfirmState({
       title: "Delete Proxy Pool",
-      message: `Delete proxy pool "${proxyPool.name}"?`,
+      message: isUsed
+        ? `Force delete "${proxyPool.name}"? It will be unbound from its API key / OAuth connection(s) and permanently deleted.`
+        : `Delete proxy pool "${proxyPool.name}"?`,
       onConfirm: async () => {
         setConfirmState(null);
         try {
           const res = await fetch(`/api/proxy-pools/${proxyPool.id}`, { method: "DELETE" });
           if (res.ok) {
+            const data = await res.json().catch(() => ({}));
             setProxyPools((prev) => prev.filter((item) => item.id !== proxyPool.id));
-            notify.success("Proxy pool deleted");
+            notify.success(
+              data.unboundConnections > 0
+                ? `Proxy deleted & unbound from ${data.unboundConnections} connection(s)`
+                : "Proxy pool deleted"
+            );
             return;
           }
 
           const data = await res.json();
-          if (res.status === 409) {
-            notify.warning(`Cannot delete: ${data.boundConnectionCount || 0} connection(s) are still using this pool.`);
-          } else {
-            notify.error(data.error || "Failed to delete proxy pool");
-          }
+          notify.error(data.error || "Failed to delete proxy pool");
         } catch (error) {
           console.log("Error deleting proxy pool:", error);
           notify.error("Failed to delete proxy pool");
@@ -626,13 +653,41 @@ export default function ProxyPoolsPage() {
     }
   };
 
-  const handleAutoFetchHttp = async (forceRotate = false) => {
+  const handleFarmProxies = async () => {
     setAutoFetching(true);
+    setFarmState({ running: true, phase: "fetching", tested: 0, totalCandidates: 0, valid: 0, lost: 0, etaSeconds: 0, elapsedSeconds: 0 });
     try {
       const res = await fetch("/api/proxy-pools/auto-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "run", forceRotate, limit: 3, maxCandidates: 60 }),
+        body: JSON.stringify({ action: "farm", limit: 4, maxCandidates: 60 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Farm proxy failed");
+        return;
+      }
+      await fetchProxyPools();
+      setAutoLastRunAt(new Date().toISOString());
+      notify.success(
+        `Farm selesai: Valid ${data.valid || 0}, Lost ${data.lost || 0}, Applied 1:1 ke ${data.boundConnections || 0} koneksi`
+      );
+    } catch (error) {
+      console.log("Error farming proxies:", error);
+      notify.error("Farm proxy failed");
+    } finally {
+      setAutoFetching(false);
+    }
+  };
+
+  const handleAutoFetchHttp = async (forceRotate = false) => {
+    setAutoFetching(true);
+    setFarmState({ running: true, phase: "fetching", tested: 0, totalCandidates: 0, valid: 0, lost: 0, etaSeconds: 0 });
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "run", forceRotate, extraStandby: 3, maxCandidates: 120 }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -642,7 +697,7 @@ export default function ProxyPoolsPage() {
       await fetchProxyPools();
       setAutoLastRunAt(new Date().toISOString());
       notify.success(
-        `Auto HTTP: +${data.added || 0} active, -${data.deleted || 0} old deleted, applied to ${data.boundConnections || 0} providers`
+        `1:1 Rotate: Valid ${data.valid || 0}, Lost ${data.lost || 0}, Applied to ${data.boundConnections || 0} connection(s), Deleted ${data.deleted || 0} old`
       );
     } catch (error) {
       console.log("Error auto-fetching HTTP proxies:", error);
@@ -772,12 +827,22 @@ export default function ProxyPoolsPage() {
           <Button
             size="sm"
             variant="secondary"
+            icon="agriculture"
+            loading={autoFetching}
+            disabled={autoFetching || healthChecking || bulkBusy}
+            onClick={handleFarmProxies}
+          >
+            {autoFetching ? "Farming..." : "Farm Proxy"}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
             icon="travel_explore"
             loading={autoFetching}
             disabled={autoFetching || healthChecking || bulkBusy}
             onClick={() => handleAutoFetchHttp(true)}
           >
-            {autoFetching ? "Finding..." : "Auto Find & Apply"}
+            Rotate 1:1
           </Button>
           <Button size="sm" variant="secondary" icon="upload" onClick={openBatchImportModal}>
             Batch Import
@@ -802,6 +867,30 @@ export default function ProxyPoolsPage() {
             label="Auto 2-Day HTTP"
           />
         </div>
+        {(autoFetching || farmState?.running || (farmState && (farmState.valid > 0 || farmState.lost > 0))) && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-semibold uppercase text-primary">
+                {farmState?.running ? `Farm: ${farmState.phase}` : "Last Farm"}
+              </span>
+              <span className="tabular-nums text-text-main">
+                Tested: {farmState?.tested || 0} / {farmState?.totalCandidates || 0}
+              </span>
+              <Badge variant="success">Valid: {farmState?.valid || 0}</Badge>
+              <Badge variant="error">Lost: {farmState?.lost || 0}</Badge>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 font-medium tabular-nums text-text-muted">
+              {farmState?.running && (
+                <span>
+                  Estimasi: {farmState.etaSeconds > 0 ? `~${farmState.etaSeconds}s` : "menghitung..."}
+                </span>
+              )}
+              <span>
+                Waktu Search: {farmState?.elapsedSeconds || 0}s
+              </span>
+            </div>
+          </div>
+        )}
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-2 text-xs text-text-muted">
             Status
@@ -873,98 +962,190 @@ export default function ProxyPoolsPage() {
           <div className="text-center py-10">
             <p className="text-text-main font-medium mb-1">No proxy pool entries yet</p>
             <p className="text-sm text-text-muted mb-4">
-              Create a proxy pool entry, then assign it to connections.
+              Click Farm Proxy to fetch, test, ping, and assign 1:1 proxies to your connections.
             </p>
             <Button icon="add" onClick={openCreateModal}>Add Proxy Pool</Button>
           </div>
         ) : visiblePools.length === 0 ? (
           <p className="py-10 text-center text-sm text-text-muted">No proxy pools match this status.</p>
         ) : (
-          <div className="flex flex-col divide-y divide-black/[0.04] dark:divide-white/[0.05]">
-            {visiblePools.map((pool) => (
-              <div key={pool.id} className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-start gap-3 min-w-0 flex-1">
-                  <input
-                    type="checkbox"
-                    checked={selectedIds.includes(pool.id)}
-                    onChange={(event) => toggleSelect(pool.id, event.target.checked, event.nativeEvent.shiftKey === true)}
-                    disabled={bulkBusy || healthChecking}
-                    aria-label={`Select ${pool.name}`}
-                    className="mt-1 size-4 shrink-0 rounded border-black/20 dark:border-white/20"
-                  />
-                  <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <p className="min-w-0 max-w-full truncate text-sm font-medium sm:max-w-[18rem]">{pool.name}</p>
-                    <Badge variant={getStatusVariant(pool.testStatus)} size="sm" dot>
-                      {pool.testStatus || "unknown"}
-                    </Badge>
-                    <Badge variant={pool.isActive ? "success" : "default"} size="sm">
-                      {pool.isActive ? "active" : "inactive"}
-                    </Badge>
-                    {pool.type === "vercel" && (
-                      <Badge variant="default" size="sm">vercel relay</Badge>
-                    )}
-                    {pool.type === "cloudflare" && (
-                      <Badge variant="default" size="sm">cloudflare relay</Badge>
-                    )}
-                    {pool.type === "deno" && (
-                      <Badge variant="default" size="sm">deno relay</Badge>
-                    )}
-                    {pool.type === "netlify" && (
-                      <Badge variant="default" size="sm">netlify relay</Badge>
-                    )}
-                    <Badge variant="default" size="sm">
-                      {pool.boundConnectionCount || 0} bound
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-text-muted truncate mt-1">{pool.proxyUrl}</p>
-                  {pool.noProxy ? (
-                    <p className="text-xs text-text-muted truncate">No proxy: {pool.noProxy}</p>
-                  ) : null}
-                  <p className="text-[11px] text-text-muted mt-1">
-                    Last tested: {formatDateTime(pool.lastTestedAt)}
-                    {pool.lastError ? ` · ${pool.lastError}` : ""}
-                  </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end gap-1">
-                  <Toggle
-                    size="sm"
-                    checked={pool.isActive === true}
-                    onChange={() => handleToggleActive(pool)}
-                    title={pool.isActive ? "Disable" : "Enable"}
-                  />
-                  <button
-                    onClick={() => handleTest(pool.id)}
-                    className="p-2 rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary"
-                    title="Test proxy"
-                    disabled={testingId === pool.id}
-                  >
-                    <span
-                      className="material-symbols-outlined text-[18px]"
-                      style={testingId === pool.id ? { animation: "spin 1s linear infinite" } : undefined}
-                    >
-                      {testingId === pool.id ? "progress_activity" : "science"}
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => openEditModal(pool)}
-                    className="p-2 rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-primary"
-                    title="Edit"
-                  >
-                    <span className="material-symbols-outlined text-[18px]">edit</span>
-                  </button>
-                  <button
-                    onClick={() => handleDelete(pool)}
-                    className="p-2 rounded hover:bg-red-500/10 text-red-500"
-                    title="Delete"
-                  >
-                    <span className="material-symbols-outlined text-[18px]">delete</span>
-                  </button>
-                </div>
+          <div className="flex flex-col gap-6">
+            {/* Table 1: Used Proxies (Sudah Digunakan - 1:1 per API Key / OAuth) */}
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-text-main">
+                  Used Proxies — Sudah Digunakan ({usedPools.length})
+                </h3>
+                <span className="text-xs text-text-muted">Locked 1:1 per connection (cannot be reused)</span>
               </div>
-            ))}
+              {usedPools.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-border/60 py-4 text-center text-xs text-text-muted">
+                  No proxies currently assigned.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border/60">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-black/[0.03] text-text-muted dark:bg-white/[0.03]">
+                      <tr>
+                        <th className="px-3 py-2">Sel</th>
+                        <th className="px-3 py-2">Proxy</th>
+                        <th className="px-3 py-2">Ping</th>
+                        <th className="px-3 py-2">Used By (API Key / OAuth)</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/50">
+                      {usedPools.map((pool) => (
+                        <tr key={pool.id} className="hover:bg-black/[0.015] dark:hover:bg-white/[0.015]">
+                          <td className="px-3 py-2">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.includes(pool.id)}
+                              onChange={(event) => toggleSelect(pool.id, event.target.checked, event.nativeEvent.shiftKey === true)}
+                              disabled={bulkBusy || healthChecking}
+                              className="size-4 rounded border-black/20 dark:border-white/20"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="font-medium text-text-main">{pool.name}</div>
+                            <div className="font-mono text-[11px] text-text-muted">{pool.proxyUrl}</div>
+                          </td>
+                          <td className="px-3 py-2 tabular-nums">
+                            {Number.isFinite(pool.elapsedMs) ? `${pool.elapsedMs}ms` : "-"}
+                          </td>
+                          <td className="px-3 py-2">
+                            {pool.boundConnections?.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {pool.boundConnections.map((c) => (
+                                  <Badge key={c.id} variant="info">{c.provider}: {c.name}</Badge>
+                                ))}
+                              </div>
+                            ) : pool.boundConnectionLabel ? (
+                              <Badge variant="info">{pool.boundConnectionLabel}</Badge>
+                            ) : (
+                              <span className="text-text-muted">Used</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2">
+                            <Badge variant={getStatusVariant(pool.testStatus)}>
+                              {pool.testStatus || "unknown"}
+                            </Badge>
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                onClick={() => handleTest(pool.id)}
+                                disabled={testingId === pool.id}
+                                className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
+                                title="Test & Ping"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">
+                                  {testingId === pool.id ? "progress_activity" : "network_check"}
+                                </span>
+                              </button>
+                              <button
+                                onClick={() => handleDelete(pool)}
+                                className="rounded p-1.5 text-red-500 hover:bg-red-500/10"
+                                title="Force Delete & Unbind"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">delete</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Table 2: Unused / Standby Proxies (Belum Digunakan - Menunggu Giliran) */}
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-text-main">
+                  Unused / Standby Proxies — Belum Digunakan ({unusedPools.length})
+                </h3>
+                <span className="text-xs text-text-muted">Waiting in queue for failover or new connections</span>
+              </div>
+              {unusedPools.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-border/60 py-4 text-center text-xs text-text-muted">
+                  No standby proxies available. Click Farm Proxy to stock up.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border/60">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-black/[0.03] text-text-muted dark:bg-white/[0.03]">
+                      <tr>
+                        <th className="px-3 py-2">Sel</th>
+                        <th className="px-3 py-2">Proxy</th>
+                        <th className="px-3 py-2">Ping</th>
+                        <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2">Last Tested</th>
+                        <th className="px-3 py-2 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/50">
+                      {unusedPools.map((pool) => (
+                        <tr key={pool.id} className="hover:bg-black/[0.015] dark:hover:bg-white/[0.015]">
+                          <td className="px-3 py-2">
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.includes(pool.id)}
+                              onChange={(event) => toggleSelect(pool.id, event.target.checked, event.nativeEvent.shiftKey === true)}
+                              disabled={bulkBusy || healthChecking}
+                              className="size-4 rounded border-black/20 dark:border-white/20"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="font-medium text-text-main">{pool.name}</div>
+                            <div className="font-mono text-[11px] text-text-muted">{pool.proxyUrl}</div>
+                          </td>
+                          <td className="px-3 py-2 tabular-nums">
+                            {Number.isFinite(pool.elapsedMs) ? `${pool.elapsedMs}ms` : "-"}
+                          </td>
+                          <td className="px-3 py-2">
+                            <Badge variant={getStatusVariant(pool.testStatus)}>
+                              {pool.testStatus || "unknown"}
+                            </Badge>
+                          </td>
+                          <td className="px-3 py-2 text-text-muted">{formatDateTime(pool.lastTestedAt)}</td>
+                          <td className="px-3 py-2 text-right">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                onClick={() => handleTest(pool.id)}
+                                disabled={testingId === pool.id}
+                                className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
+                                title="Test & Ping"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">
+                                  {testingId === pool.id ? "progress_activity" : "network_check"}
+                                </span>
+                              </button>
+                              <button
+                                onClick={() => openEditModal(pool)}
+                                className="rounded p-1.5 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
+                                title="Edit"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">edit</span>
+                              </button>
+                              <button
+                                onClick={() => handleDelete(pool)}
+                                className="rounded p-1.5 text-red-500 hover:bg-red-500/10"
+                                title="Delete"
+                              >
+                                <span className="material-symbols-outlined text-[16px]">delete</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </Card>

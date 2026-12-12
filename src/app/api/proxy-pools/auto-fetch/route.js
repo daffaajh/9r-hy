@@ -1,16 +1,17 @@
 import { NextResponse } from "next/server";
 import { getSettings, updateSettings } from "@/lib/localDb";
-import { runAutoHttpProxyCycle } from "@/lib/network/autoHttpProxy";
+import { farmProxies, getFarmProgress, runAutoHttpProxyCycle } from "@/lib/network/autoHttpProxy";
 
 export const dynamic = "force-dynamic";
 
-// GET /api/proxy-pools/auto-fetch - Get Auto HTTP Proxy (2-day + failover) status
+// GET /api/proxy-pools/auto-fetch - Get Auto HTTP Proxy status + live farm progress
 export async function GET() {
   try {
     const settings = await getSettings();
     return NextResponse.json({
       enabled: Boolean(settings?.autoHttpProxyEnabled),
       lastRunAt: settings?.autoHttpProxyLastRunAt || null,
+      farm: getFarmProgress(),
     });
   } catch (error) {
     console.log("Error reading auto HTTP proxy settings:", error);
@@ -18,7 +19,7 @@ export async function GET() {
   }
 }
 
-// POST /api/proxy-pools/auto-fetch - Toggle 2-day auto-rotation or run immediately
+// POST /api/proxy-pools/auto-fetch - Toggle 2-day auto-farm, farm proxies, or run 1:1 cycle
 export async function POST(request) {
   try {
     const body = await request.json().catch(() => ({}));
@@ -33,24 +34,25 @@ export async function POST(request) {
 
       const cycle = await runAutoHttpProxyCycle({
         forceRotate: false,
-        targetCount: body?.limit || 3,
-        maxCandidates: body?.maxCandidates || 60,
+        extraStandby: Number(body?.extraStandby ?? 3),
+        maxCandidates: Number(body?.maxCandidates ?? 120),
       });
       return NextResponse.json({ ...cycle, enabled: true });
     }
 
+    if (body?.action === "farm") {
+      const result = await farmProxies({
+        targetCount: Number(body?.limit ?? 4),
+        maxCandidates: Number(body?.maxCandidates ?? 60),
+      });
+      return NextResponse.json(result);
+    }
+
     const cycle = await runAutoHttpProxyCycle({
       forceRotate: Boolean(body?.forceRotate),
-      targetCount: body?.limit || 3,
-      maxCandidates: body?.maxCandidates || 60,
+      extraStandby: Number(body?.extraStandby ?? 3),
+      maxCandidates: Number(body?.maxCandidates ?? 120),
     });
-
-    if (!cycle.ok && cycle.added === 0) {
-      return NextResponse.json(
-        { ...cycle, error: "No active HTTP proxy found from public sources" },
-        { status: 502 }
-      );
-    }
 
     return NextResponse.json(cycle);
   } catch (error) {
