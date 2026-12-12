@@ -1163,7 +1163,7 @@ export default function ProxyPoolsPage() {
               <Button
                 size="sm"
                 icon="hub"
-                onClick={() => handleApplyGreenOneToOne(null)}
+                onClick={handleSelectGreen}
                 disabled={bulkBusy || healthChecking}
               >
                 Apply Green 1:1 ({greenUnusedPools.length})
@@ -1441,6 +1441,25 @@ export default function ProxyPoolsPage() {
               Clear
             </Button>
           </div>
+          {providerConnections.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {Array.from(new Set(providerConnections.map((c) => c.provider))).map((prov) => {
+                const provIds = providerConnections.filter((c) => c.provider === prov && !c.proxyPoolId).map((c) => c.id);
+                const allProvIds = providerConnections.filter((c) => c.provider === prov).map((c) => c.id);
+                const targetIds = provIds.length > 0 ? provIds : allProvIds;
+                return (
+                  <button
+                    key={prov}
+                    type="button"
+                    onClick={() => setSelectedConnIds(targetIds)}
+                    className="rounded-full border border-border px-2.5 py-0.5 text-[11px] font-medium text-text-main hover:border-primary hover:text-primary"
+                  >
+                    + {prov} ({targetIds.length})
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div className="max-h-64 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60">
             {providerConnections.length === 0 ? (
               <p className="py-6 text-center text-xs text-text-muted">No active provider connections found.</p>
