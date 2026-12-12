@@ -1,19 +1,26 @@
 import https from "https";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import pkg from "../../../../package.json" with { type: "json" };
 
-const NPM_PACKAGE_NAME = "9router";
-const VERSION_CACHE_TTL_MS = 3600000; // cache npm latest lookup for 1h
+const execFileAsync = promisify(execFile);
+const GITHUB_REPO = process.env.GITHUB_REPO || "daffaajh/9r-hy";
+const GITHUB_BRANCH = process.env.GITHUB_BRANCH || "main";
+const VERSION_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-// Survive hot reload; one cache per process
-const versionCache = (global.__npmVersionCache ??= { value: null, fetchedAt: 0 });
+const versionCache = (global.__githubVersionCache ??= { data: null, fetchedAt: 0 });
 
-// Fetch latest version from npm registry
-function fetchLatestVersion() {
+function fetchRemotePackageVersion() {
   return new Promise((resolve) => {
     const req = https.get(
-      `https://registry.npmjs.org/${NPM_PACKAGE_NAME}/latest`,
+      `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/package.json`,
       { timeout: 4000 },
       (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
         let data = "";
         res.on("data", (chunk) => (data += chunk));
         res.on("end", () => {
@@ -31,31 +38,55 @@ function fetchLatestVersion() {
 }
 
 function compareVersions(a, b) {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
+  const pa = String(a || "0.0.0").split(".").map(Number);
+  const pb = String(b || "0.0.0").split(".").map(Number);
   for (let i = 0; i < 3; i++) {
-    if (pa[i] > pb[i]) return 1;
-    if (pa[i] < pb[i]) return -1;
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
   }
   return 0;
 }
 
-async function getLatestVersionCached() {
-  if (versionCache.value && Date.now() - versionCache.fetchedAt < VERSION_CACHE_TTL_MS) {
-    return versionCache.value;
+async function getBehindCommitCount() {
+  try {
+    await execFileAsync("git", ["fetch", "origin", GITHUB_BRANCH, "--quiet"], { timeout: 6000 });
+    const { stdout } = await execFileAsync(
+      "git",
+      ["rev-list", "--count", `HEAD..origin/${GITHUB_BRANCH}`],
+      { timeout: 4000 }
+    );
+    const count = Number(stdout.trim());
+    return Number.isFinite(count) ? count : 0;
+  } catch {
+    return 0;
   }
-  const latest = await fetchLatestVersion();
-  if (latest) {
-    versionCache.value = latest;
-    versionCache.fetchedAt = Date.now();
-  }
-  return latest;
 }
 
 export async function GET() {
-  const latestVersion = await getLatestVersionCached();
-  const currentVersion = pkg.version;
-  const hasUpdate = latestVersion ? compareVersions(latestVersion, currentVersion) > 0 : false;
+  if (versionCache.data && Date.now() - versionCache.fetchedAt < VERSION_CACHE_TTL_MS) {
+    return Response.json(versionCache.data);
+  }
 
-  return Response.json({ currentVersion, latestVersion, hasUpdate });
+  const [latestVersion, behindCommits] = await Promise.all([
+    fetchRemotePackageVersion(),
+    getBehindCommitCount(),
+  ]);
+
+  const currentVersion = pkg.version;
+  const versionAhead = latestVersion ? compareVersions(latestVersion, currentVersion) > 0 : false;
+  const hasUpdate = versionAhead || behindCommits > 0;
+
+  const payload = {
+    currentVersion,
+    latestVersion: latestVersion || currentVersion,
+    hasUpdate,
+    behindCommits,
+    repo: GITHUB_REPO,
+    branch: GITHUB_BRANCH,
+  };
+
+  versionCache.data = payload;
+  versionCache.fetchedAt = Date.now();
+
+  return Response.json(payload);
 }

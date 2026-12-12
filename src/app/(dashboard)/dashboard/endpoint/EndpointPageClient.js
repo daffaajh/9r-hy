@@ -1171,6 +1171,16 @@ export default function APIPageClient({ machineId }) {
                   <span className="text-xs text-text-muted">
                     Created {new Date(key.createdAt).toLocaleDateString()}
                   </span>
+                  <span
+                    className="inline-flex items-center gap-2 text-xs text-text-muted tabular-nums"
+                    title={`Requests: ${(key.usageStats?.requests || 0).toLocaleString()} | Input tokens: ${(key.usageStats?.promptTokens || 0).toLocaleString()} | Output tokens: ${(key.usageStats?.completionTokens || 0).toLocaleString()}`}
+                  >
+                    <span>Req: {(key.usageStats?.requests || 0).toLocaleString()}</span>
+                    <span>•</span>
+                    <span>In: {(key.usageStats?.promptTokens || 0).toLocaleString()}</span>
+                    <span>•</span>
+                    <span>Out: {(key.usageStats?.completionTokens || 0).toLocaleString()}</span>
+                  </span>
                   <KeyLimitMeter status={key.limitStatus} />
                   <KeyAccessControls
                     inline

@@ -117,3 +117,26 @@ export async function getApiKeyPeriodUsage(key, reset, now = new Date()) {
   );
   return { cost: row?.cost || 0, tokens: row?.tokens || 0 };
 }
+
+/** Aggregate all-time request count and input/output token usage grouped by API key. */
+export async function getAllApiKeysUsageStats() {
+  const db = await getAdapter();
+  const rows = db.all(
+    `SELECT apiKey,
+            COUNT(*) AS requests,
+            COALESCE(SUM(promptTokens), 0) AS promptTokens,
+            COALESCE(SUM(completionTokens), 0) AS completionTokens
+     FROM usageHistory
+     WHERE apiKey IS NOT NULL AND apiKey != ''
+     GROUP BY apiKey`
+  );
+  const map = new Map();
+  for (const row of rows) {
+    map.set(row.apiKey, {
+      requests: Number(row.requests) || 0,
+      promptTokens: Number(row.promptTokens) || 0,
+      completionTokens: Number(row.completionTokens) || 0,
+    });
+  }
+  return map;
+}

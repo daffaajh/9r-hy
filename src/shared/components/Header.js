@@ -135,6 +135,13 @@ const getPageInfo = (pathname) => {
       icon: "lan",
       breadcrumbs: [],
     };
+  if (pathname.includes("/health-monitor"))
+    return {
+      title: "Health Monitor",
+      description: "Live provider accounts, proxy health, and upstream error monitor",
+      icon: "monitor_heart",
+      breadcrumbs: [],
+    };
   if (pathname.includes("/skills"))
     return {
       title: "Agent Skills",

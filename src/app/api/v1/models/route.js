@@ -428,6 +428,13 @@ export async function buildModelsList(kindFilter, options = {}) {
   }
 
   const models = [];
+  if (Array.isArray(kindFilter) && kindFilter.includes(LLM_KIND)) {
+    models.push({
+      id: "9r/auto",
+      object: "model",
+      owned_by: "9router",
+    });
+  }
   const combosByName = new Map(
     combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
   );

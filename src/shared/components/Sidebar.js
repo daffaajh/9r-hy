@@ -37,6 +37,7 @@ const debugItems = [
 
 const systemItems = [
   { href: "/dashboard/proxy-pools", label: "Proxy Pools", icon: "lan" },
+  { href: "/dashboard/health-monitor", label: "Health Monitor", icon: "monitor_heart" },
   { href: "/dashboard/skills", label: "Skills", icon: "extension" },
 ];
 

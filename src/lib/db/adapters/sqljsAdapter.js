@@ -23,8 +23,15 @@ export async function createSqlJsAdapter(filePath) {
 
   function persist() {
     const data = db.export();
-    fs.writeFileSync(filePath, Buffer.from(data));
-    dirty = false;
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, Buffer.from(data));
+      fs.renameSync(tmpPath, filePath);
+      dirty = false;
+    } catch (e) {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      throw e;
+    }
   }
 
   function scheduleSave() {
@@ -99,17 +106,20 @@ export async function createSqlJsAdapter(filePath) {
     }
   }
 
-  function close() {
-    if (saveTimer) clearTimeout(saveTimer);
-    if (dirty) persist();
-    db.close();
-  }
-
   // Flush on shutdown
   const flush = () => { if (dirty) try { persist(); } catch {} };
   process.on("beforeExit", flush);
   process.on("SIGINT", flush);
   process.on("SIGTERM", flush);
+
+  function close() {
+    if (saveTimer) clearTimeout(saveTimer);
+    process.off("beforeExit", flush);
+    process.off("SIGINT", flush);
+    process.off("SIGTERM", flush);
+    if (dirty) persist();
+    db.close();
+  }
 
   return { driver: "sql.js", run, get, all, exec, transaction, close, raw: db };
 }

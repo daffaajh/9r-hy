@@ -47,6 +47,9 @@ export default function ProxyPoolsPage() {
   const [netlifyForm, setNetlifyForm] = useState({ netlifyToken: "", projectName: "netlify-relay" });
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [autoFetching, setAutoFetching] = useState(false);
+  const [autoEnabled, setAutoEnabled] = useState(false);
+  const [autoLastRunAt, setAutoLastRunAt] = useState(null);
   const [deploying, setDeploying] = useState(false);
   const [testingId, setTestingId] = useState(null);
   const [selectedPoolIds, setSelectedIds] = useState([]);
@@ -91,6 +94,15 @@ export default function ProxyPoolsPage() {
 
   useEffect(() => {
     fetchProxyPools();
+    fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) {
+          setAutoEnabled(Boolean(data.enabled));
+          setAutoLastRunAt(data.lastRunAt || null);
+        }
+      })
+      .catch(() => {});
   }, [fetchProxyPools]);
 
   const resetForm = () => {
@@ -614,6 +626,63 @@ export default function ProxyPoolsPage() {
     }
   };
 
+  const handleAutoFetchHttp = async (forceRotate = false) => {
+    setAutoFetching(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "run", forceRotate, limit: 3, maxCandidates: 60 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Auto-fetch HTTP proxy failed");
+        return;
+      }
+      await fetchProxyPools();
+      setAutoLastRunAt(new Date().toISOString());
+      notify.success(
+        `Auto HTTP: +${data.added || 0} active, -${data.deleted || 0} old deleted, applied to ${data.boundConnections || 0} providers`
+      );
+    } catch (error) {
+      console.log("Error auto-fetching HTTP proxies:", error);
+      notify.error("Auto-fetch HTTP proxy failed");
+    } finally {
+      setAutoFetching(false);
+    }
+  };
+
+  const handleToggleAutoHttp = async (nextEnabled) => {
+    setAutoFetching(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "toggle", enabled: nextEnabled, limit: 3, maxCandidates: 60 }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Failed to update Auto HTTP setting");
+        return;
+      }
+      setAutoEnabled(Boolean(data.enabled));
+      if (data.enabled) {
+        await fetchProxyPools();
+        setAutoLastRunAt(new Date().toISOString());
+        notify.success(
+          `Auto 2-Day HTTP enabled: +${data.added || 0} active, applied to ${data.boundConnections || 0} providers`
+        );
+      } else {
+        notify.info("Auto 2-Day HTTP disabled");
+      }
+    } catch (error) {
+      console.log("Error toggling Auto HTTP:", error);
+      notify.error("Failed to toggle Auto HTTP");
+    } finally {
+      setAutoFetching(false);
+    }
+  };
+
   const activeCount = useMemo(
     () => proxyPools.filter((pool) => pool.isActive === true).length,
     [proxyPools]
@@ -700,6 +769,16 @@ export default function ProxyPoolsPage() {
             )}
           </div>
 
+          <Button
+            size="sm"
+            variant="secondary"
+            icon="travel_explore"
+            loading={autoFetching}
+            disabled={autoFetching || healthChecking || bulkBusy}
+            onClick={() => handleAutoFetchHttp(true)}
+          >
+            {autoFetching ? "Finding..." : "Auto Find & Apply"}
+          </Button>
           <Button size="sm" variant="secondary" icon="upload" onClick={openBatchImportModal}>
             Batch Import
           </Button>
@@ -708,6 +787,21 @@ export default function ProxyPoolsPage() {
       </div>
 
       <Card>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/60 bg-black/[0.02] px-3 py-2.5 dark:bg-white/[0.02]">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-text-main">Auto HTTP Proxy (2-Day Rotation & Dead-Proxy Failover)</p>
+            <p className="text-xs text-text-muted">
+              Auto-creates active HTTP proxies, applies them to all provider connections, replaces dead proxies, and permanently deletes used ones.
+              {autoLastRunAt ? ` Last run: ${formatDateTime(autoLastRunAt)}` : ""}
+            </p>
+          </div>
+          <Toggle
+            checked={autoEnabled}
+            disabled={autoFetching}
+            onChange={handleToggleAutoHttp}
+            label="Auto 2-Day HTTP"
+          />
+        </div>
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-2 text-xs text-text-muted">
             Status

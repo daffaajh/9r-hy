@@ -84,18 +84,47 @@ http.createServer = (...args) => {
       return origEmit.call(this, event, ...eventArgs);
     }
 
+    const MAX_H2C_BODY_BYTES = 10 * 1024 * 1024;
     const contentLength = Number(req.headers["content-length"] || 0);
-    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > MAX_H2C_BODY_BYTES) {
       socket.destroy();
       return true;
     }
-    const chunks = [head];
+    delete req.headers.upgrade;
+    delete req.headers["http2-settings"];
+    req.headers.connection = "close";
+
+    let chunks = [head];
     let received = head.length;
+    if (received > MAX_H2C_BODY_BYTES) {
+      chunks = null;
+      socket.destroy();
+      return true;
+    }
+    const cleanup = () => {
+      chunks = null;
+      socket.off("data", readBody);
+    };
+    function readBody(chunk) {
+      received += chunk.length;
+      if (received > MAX_H2C_BODY_BYTES) {
+        cleanup();
+        socket.destroy();
+        return;
+      }
+      chunks.push(chunk);
+      if (received < contentLength) return;
+      socket.off("data", readBody);
+      socket.off("close", cleanup);
+      socket.off("error", cleanup);
+      serve();
+    }
     const serve = () => {
       // Replay the upgraded request through the existing HTTP/1.1 handler.
       const replay = new http.IncomingMessage(socket);
       Object.assign(replay, { method: req.method, url: req.url, headers: req.headers, complete: true });
-      if (received) replay.push(Buffer.concat(chunks, received).subarray(0, contentLength));
+      if (received && chunks) replay.push(Buffer.concat(chunks, received).subarray(0, contentLength));
+      chunks = null;
       replay.push(null);
       const res = new http.ServerResponse(replay);
       res.shouldKeepAlive = false;
@@ -108,18 +137,11 @@ http.createServer = (...args) => {
     };
     if (received >= contentLength) serve();
     else {
-      socket.on("data", function readBody(chunk) {
-        chunks.push(chunk);
-        received += chunk.length;
-        if (received < contentLength) return;
-        socket.off("data", readBody);
-        serve();
-      });
+      socket.once("close", cleanup);
+      socket.once("error", cleanup);
+      socket.on("data", readBody);
       socket.resume();
     }
-    delete req.headers.upgrade;
-    delete req.headers["http2-settings"];
-    req.headers.connection = "close";
     return true;
   };
   return server;

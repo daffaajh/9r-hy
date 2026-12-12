@@ -18,7 +18,7 @@ import {
 
 // OpenCode v2 UA shape: opencode/<channel>/<version>/<client>. Upstream rejects
 // the v1 "opencode/1.18.x" form with 403 FreeTierError since 2026-10-14.
-const OPENCODE_UA = "opencode/latest/2.0.26/cli";
+const OPENCODE_UA = process.env.OPENCODE_UA || "opencode/latest/2.0.26/cli";
 const OPENCODE_CLIENT = "cli";
 const MAX_SESSION_LENGTH = 256;
 const MAX_TOOL_NAME_LEN = 128;
@@ -27,12 +27,13 @@ const SESSION_FIELD = "_opencodeSession";
 export const OPENCODE_SESSION_RE = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const BASE62_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-// Free-lane load shedding: total attempts (first try + retries) and backoff.
-// Live bursts last ~20 s (a request that kept failing for 8 s succeeded at 19 s),
-// so the schedule below covers 800+1600+2400+3200+4000*3 = ~20 s.
-const OPENCODE_OVERLOAD_ATTEMPTS = 8;
-const OPENCODE_OVERLOAD_BASE_MS = 800;
-const OPENCODE_OVERLOAD_MAX_MS = 4000;
+// Free-lane load shedding: keep retries bounded so clients don't hit gateway timeouts.
+const parsedOverloadAttempts = Number(process.env.OPENCODE_OVERLOAD_ATTEMPTS);
+const OPENCODE_OVERLOAD_ATTEMPTS = Number.isFinite(parsedOverloadAttempts) && parsedOverloadAttempts >= 1
+  ? Math.floor(parsedOverloadAttempts)
+  : 3;
+const OPENCODE_OVERLOAD_BASE_MS = 600;
+const OPENCODE_OVERLOAD_MAX_MS = 2000;
 const OPENCODE_OVERLOAD_RE = /overloaded/i;
 
 /**
