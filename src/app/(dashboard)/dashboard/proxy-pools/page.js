@@ -828,6 +828,39 @@ export default function ProxyPoolsPage() {
     setShowApplyModal(true);
   };
 
+  const handleAddProxyMissingAll = async () => {
+    if (greenUnusedPools.length === 0) {
+      notify.warning("Tidak ada proxy hijau (active) di tabel Unused.");
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "apply-green",
+          onlyMissing: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Failed to add proxies to missing connections");
+        return;
+      }
+      if (data.applyProgress) {
+        setApplyProgress({ ...data.applyProgress, running: true });
+        wasApplyRunningRef.current = true;
+      }
+      await refreshAutoFetchMeta();
+      notify.success("Add Proxy (yang belum punya proxy) berjalan di latar belakang — pantau di progress bar.");
+    } catch {
+      notify.error("Failed to start Add Proxy");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const handleOpenMoveModal = async (proxyIdsList) => {
     const ids = Array.isArray(proxyIdsList) ? proxyIdsList.filter(Boolean) : [];
     if (ids.length === 0) {
@@ -1294,14 +1327,26 @@ export default function ProxyPoolsPage() {
               </Button>
             )}
             {greenUnusedPools.length > 0 && (
-              <Button
-                size="sm"
-                icon="hub"
-                onClick={handleSelectGreen}
-                disabled={bulkBusy || healthChecking}
-              >
-                Apply Green 1:1 ({greenUnusedPools.length})
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="add_link"
+                  onClick={handleAddProxyMissingAll}
+                  disabled={bulkBusy || healthChecking || applyProgress?.running}
+                  title="Auto-test & pasang proxy hijau 1:1 hanya untuk semua API Key / OAuth yang belum punya proxy"
+                >
+                  Add Proxy ({providerConnections.filter((c) => !c.proxyPoolId).length})
+                </Button>
+                <Button
+                  size="sm"
+                  icon="hub"
+                  onClick={handleSelectGreen}
+                  disabled={bulkBusy || healthChecking || applyProgress?.running}
+                >
+                  Apply Green 1:1 ({greenUnusedPools.length})
+                </Button>
+              </>
             )}
             {usedPools.length > 0 && (
               <Button

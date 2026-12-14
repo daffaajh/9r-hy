@@ -711,6 +711,7 @@ export async function applyActiveProxiesOneToOne({
   proxyIds = null,
   connectionIds = null,
   providers = null,
+  onlyMissing = false,
   skipLiveVerify = false,
 } = {}) {
   if (globalThis._applyGreenInFlight) {
@@ -762,9 +763,14 @@ export async function applyActiveProxiesOneToOne({
         const connMatch = connFilter ? connFilter.has(conn.id) : false;
 
         if (hasExplicitSelection) {
+          const hasValidProxy = Boolean(pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id));
           if (provMatch || connMatch) {
-            connectionsNeedingProxy.push(conn);
-            targetConnIdSet.add(conn.id);
+            if (onlyMissing && hasValidProxy) {
+              claimedPoolIds.add(pool.id);
+            } else {
+              connectionsNeedingProxy.push(conn);
+              targetConnIdSet.add(conn.id);
+            }
           } else if (pool && pool.isActive && pool.testStatus !== "error") {
             claimedPoolIds.add(pool.id);
           }

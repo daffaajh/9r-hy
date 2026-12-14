@@ -18,5 +18,8 @@ export async function register() {
 
     const { startAutoHttpProxyScheduler } = await import("@/lib/network/autoHttpProxy.js");
     startAutoHttpProxyScheduler();
+
+    const { startConnectionAutoCheckScheduler } = await import("@/lib/network/connectionAutoCheck.js");
+    startConnectionAutoCheckScheduler();
   }
 }

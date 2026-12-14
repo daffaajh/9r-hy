@@ -109,6 +109,7 @@ export async function POST(request) {
           proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : null,
           connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : null,
           providers: Array.isArray(body?.providers) ? body.providers : null,
+          onlyMissing: body?.onlyMissing === true,
         }).catch((err) => console.warn("[AutoHttpProxy] Background apply-green failed:", err?.message || err));
       }
       return NextResponse.json({

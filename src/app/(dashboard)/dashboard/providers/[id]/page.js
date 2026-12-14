@@ -80,6 +80,8 @@ export default function ProviderDetailPage() {
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
   const [connFilter, setConnFilter] = useState("all");
   const [connSearch, setConnSearch] = useState("");
+  const [addProxyProgress, setAddProxyProgress] = useState(null);
+  const [addProxyBusy, setAddProxyBusy] = useState(false);
   const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
@@ -842,6 +844,48 @@ export default function ProviderDetailPage() {
         }
       }
     });
+  };
+
+  const handleAddProxyMissing = async () => {
+    if (addProxyBusy) return;
+    setAddProxyBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "apply-green",
+          providers: [providerId],
+          onlyMissing: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || "Failed to add proxies");
+        setAddProxyBusy(false);
+        return;
+      }
+      if (data.applyProgress) setAddProxyProgress({ ...data.applyProgress, running: true });
+      const poll = setInterval(async () => {
+        try {
+          const r = await fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" });
+          const d = await r.json().catch(() => null);
+          if (d?.applyProgress) {
+            setAddProxyProgress(d.applyProgress);
+            if (!d.applyProgress.running) {
+              clearInterval(poll);
+              setAddProxyBusy(false);
+              await fetchConnections();
+            }
+          }
+        } catch {
+          clearInterval(poll);
+          setAddProxyBusy(false);
+        }
+      }, 1200);
+    } catch {
+      setAddProxyBusy(false);
+    }
   };
 
   const handleBulkDelete = () => {
@@ -1718,14 +1762,29 @@ export default function ProviderDetailPage() {
             <h2 className="text-lg font-semibold">Connections</h2>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2">
               {connections.length > 0 && proxyPools.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon="lan"
-                  onClick={() => setShowBulkProxyModal(true)}
-                >
-                  Apply Proxy
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="add_link"
+                    loading={addProxyBusy}
+                    disabled={addProxyBusy}
+                    onClick={handleAddProxyMissing}
+                    title="Auto-test & pasang proxy hijau 1:1 hanya untuk koneksi yang belum punya proxy"
+                  >
+                    {addProxyBusy
+                      ? `Adding Proxy (${addProxyProgress?.applied || 0}/${addProxyProgress?.totalTargets || "?"})`
+                      : `Add Proxy (${connections.filter((c) => c.isActive !== false && !c.providerSpecificData?.proxyPoolId).length})`}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="lan"
+                    onClick={() => setShowBulkProxyModal(true)}
+                  >
+                    Apply Proxy
+                  </Button>
+                </>
               )}
               {connections.length > 0 && (
                 <>
