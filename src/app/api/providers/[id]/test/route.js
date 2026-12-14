@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
-import { updateProviderConnection } from "@/lib/localDb";
 import { testSingleConnection } from "./testUtils.js";
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
-import { isPermanentAccountFailure } from "@/lib/network/connectionAutoCheck.js";
+import { isPermanentAccountFailure, disableDeadConnectionAndReleaseProxy } from "@/lib/network/connectionAutoCheck.js";
 
 // POST /api/providers/[id]/test - Test connection (with automatic dead-proxy self-healing & dead-account auto-disable)
 export async function POST(request, { params }) {
@@ -28,13 +27,11 @@ export async function POST(request, { params }) {
     }
 
     let autoDisabled = false;
+    let releasedProxyPoolId = null;
     if (!result.valid && isPermanentAccountFailure(result.error)) {
-      await updateProviderConnection(id, {
-        isActive: false,
-        testStatus: "unavailable",
-        lastError: String(result.error || "Account unavailable").slice(0, 240),
-      }).catch(() => {});
-      autoDisabled = true;
+      const res = await disableDeadConnectionAndReleaseProxy(id, result.error);
+      autoDisabled = res.disabled;
+      releasedProxyPoolId = res.releasedProxyPoolId;
     }
 
     return NextResponse.json({
@@ -44,6 +41,7 @@ export async function POST(request, { params }) {
       proxyHealed,
       newProxyUrl,
       autoDisabled,
+      releasedProxyPoolId,
     });
   } catch (error) {
     console.log("Error testing connection:", error);

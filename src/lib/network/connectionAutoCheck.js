@@ -1,4 +1,9 @@
-import { getProviderConnections, updateProviderConnection } from "@/lib/localDb";
+import {
+  getProviderConnectionById,
+  getProviderConnections,
+  updateProviderConnection,
+  updateProxyPool,
+} from "@/lib/localDb";
 import { testSingleConnection } from "@/app/api/providers/[id]/test/testUtils.js";
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
 
@@ -77,6 +82,51 @@ export function getConnectionAutoCheckStatus() {
 }
 
 /**
+ * Disable a permanently dead connection AND release its bound proxy pool back to
+ * the Unused / standby list so healthy active connections can reuse it.
+ */
+export async function disableDeadConnectionAndReleaseProxy(connOrId, reason = "Account unavailable") {
+  const conn = typeof connOrId === "string"
+    ? await getProviderConnectionById(connOrId).catch(() => null)
+    : connOrId;
+  if (!conn) return { disabled: false, releasedProxyPoolId: null };
+
+  const boundPoolId = conn?.providerSpecificData?.proxyPoolId || null;
+  const nextSpecific = { ...(conn.providerSpecificData || {}) };
+  let releasedProxyPoolId = null;
+
+  if (boundPoolId && boundPoolId !== "__none__") {
+    delete nextSpecific.proxyPoolId;
+    releasedProxyPoolId = boundPoolId;
+  }
+
+  await updateProviderConnection(conn.id, {
+    isActive: false,
+    testStatus: "unavailable",
+    lastError: String(reason || "Account unavailable").slice(0, 240),
+    ...(releasedProxyPoolId ? { providerSpecificData: nextSpecific } : {}),
+  }).catch(() => {});
+
+  if (releasedProxyPoolId) {
+    // Only mark pool as unused if no other active connection references it
+    const allConns = await getProviderConnections().catch(() => []);
+    const stillUsedElsewhere = allConns.some(
+      (c) => c.id !== conn.id && c.isActive !== false && c?.providerSpecificData?.proxyPoolId === releasedProxyPoolId
+    );
+    if (!stillUsedElsewhere) {
+      await updateProxyPool(releasedProxyPoolId, {
+        usageState: "unused",
+        boundConnectionId: null,
+        boundConnectionLabel: null,
+        isActive: true,
+      }).catch(() => {});
+    }
+  }
+
+  return { disabled: true, releasedProxyPoolId };
+}
+
+/**
  * Run health check across all active connections (or a single provider).
  * - If a connection fails due to a dead proxy (`502 ProxyFetch`), heals the proxy first and re-tests.
  * - If a connection fails with a permanent auth/token/rejected error, automatically disables it (`isActive: false`).
@@ -136,20 +186,17 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
 
           if (isPermanentAccountFailure(res.error) || conn.testStatus === "unavailable") {
             const reason = String(res.error || "Account unavailable").slice(0, 240);
-            await updateProviderConnection(conn.id, {
-              isActive: false,
-              testStatus: "unavailable",
-              lastError: reason,
-            }).catch(() => {});
+            const { releasedProxyPoolId } = await disableDeadConnectionAndReleaseProxy(conn, reason);
             disabled += 1;
             disabledConnections.push({
               id: conn.id,
               provider: conn.provider,
               name: conn.name || conn.email || conn.id.slice(0, 8),
               error: reason,
+              releasedProxyPoolId,
             });
             console.warn(
-              `[AutoCheck] Auto-disabled dead connection: ${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 8)}) — ${reason}`
+              `[AutoCheck] Auto-disabled dead connection: ${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 8)})${releasedProxyPoolId ? ` + released proxy ${releasedProxyPoolId} → Unused` : ""} — ${reason}`
             );
           } else {
             skippedTransient += 1;
