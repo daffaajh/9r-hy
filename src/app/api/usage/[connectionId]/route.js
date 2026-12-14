@@ -212,6 +212,19 @@ export async function GET(request, { params }) {
     if (usage?.message && isPermanentAccountFailure(usage.message) && connection.isActive !== false) {
       await disableDeadConnectionAndReleaseProxy(connection, usage.message).catch(() => {});
       usage = { ...usage, autoDisabled: true };
+    } else if (
+      usage?.quotas &&
+      Object.keys(usage.quotas).length > 0 &&
+      !usage.message &&
+      connection.isActive !== false &&
+      ["unavailable", "error", "expired"].includes(connection.testStatus)
+    ) {
+      // Live quota succeeded on an active account -> clear stale unavailable/error badge
+      await updateProviderConnection(connection.id, {
+        testStatus: "active",
+        lastError: null,
+        lastErrorAt: null,
+      }).catch(() => {});
     }
 
     if (isRateLimited) {
