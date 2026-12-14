@@ -85,6 +85,22 @@ export async function POST(request) {
       return NextResponse.json({ ok: true, started: true, farm: getFarmProgress() });
     }
 
+    if (body?.action === "bulk-source") {
+      const url = typeof body?.url === "string" ? body.url.trim() : "";
+      if (!isValidHttpUrl(url)) {
+        return NextResponse.json({ error: "Valid http:// or https:// source URL is required" }, { status: 400 });
+      }
+      const type = ["auto", "text", "html", "geonode"].includes(body?.type) ? body.type : "auto";
+      if (!getFarmProgress().running) {
+        void farmProxies({
+          targetCount: Number(body?.limit ?? 15),
+          maxCandidates: Number(body?.maxCandidates ?? 150),
+          onlySources: [{ url, type }],
+        }).catch((err) => console.warn("[AutoHttpProxy] Bulk source farm failed:", err?.message || err));
+      }
+      return NextResponse.json({ ok: true, started: true, farm: getFarmProgress() });
+    }
+
     if (body?.action === "apply-green") {
       const result = await applyActiveProxiesOneToOne({
         proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : null,

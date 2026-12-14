@@ -252,7 +252,7 @@ function shuffleInPlace(arr) {
   return arr;
 }
 
-export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, excludeUrls = new Set() } = {}) {
+export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, excludeUrls = new Set(), onlySources = null } = {}) {
   const targetCount = Math.min(50, Math.max(1, Math.floor(Number(limit) || 10)));
   const candidateCap = Math.min(200, Math.max(20, Math.floor(Number(maxCandidates) || 100)));
 
@@ -268,12 +268,18 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
     etaSeconds: 0,
   });
 
-  const settings = await getSettings().catch(() => ({}));
-  const customSources = Array.isArray(settings?.customProxySources) ? settings.customProxySources : [];
-  const allPriority = [
-    ...customSources.map((s) => ({ type: s.type || "auto", url: s.url })),
-    ...PRIORITY_PROXY_SOURCES,
-  ];
+  const hasOnlySources = Array.isArray(onlySources) && onlySources.length > 0;
+  let allPriority;
+  if (hasOnlySources) {
+    allPriority = onlySources.map((s) => ({ type: s.type || "auto", url: s.url }));
+  } else {
+    const settings = await getSettings().catch(() => ({}));
+    const customSources = Array.isArray(settings?.customProxySources) ? settings.customProxySources : [];
+    allPriority = [
+      ...customSources.map((s) => ({ type: s.type || "auto", url: s.url })),
+      ...PRIORITY_PROXY_SOURCES,
+    ];
+  }
 
   const priorityTexts = await Promise.all(
     allPriority.map(async (src) => {
@@ -299,7 +305,7 @@ export async function findActiveHttpProxies({ limit = 10, maxCandidates = 100, e
 
   for (const lines of priorityTexts) pushLines(lines);
 
-  if (candidates.length < candidateCap) {
+  if (!hasOnlySources && candidates.length < candidateCap) {
     const fallbackTexts = await Promise.all(FALLBACK_PROXY_SOURCES.map((src) => fetchSourceText(src)));
     const fallbackPool = [];
     for (const text of fallbackTexts) {
@@ -597,7 +603,7 @@ export async function runAutoHttpProxyCycle({
  * - Farms `targetCount` active proxies, re-tests/pings them,
  *   and saves them directly into Unused / Standby queue.
  */
-export async function farmProxies({ targetCount = 8, maxCandidates = 100 } = {}) {
+export async function farmProxies({ targetCount = 8, maxCandidates = 100, onlySources = null } = {}) {
   if (globalThis._autoHttpProxyInFlight) {
     return globalThis._autoHttpProxyInFlight;
   }
@@ -612,6 +618,7 @@ export async function farmProxies({ targetCount = 8, maxCandidates = 100 } = {})
         limit: needed,
         maxCandidates: Math.max(maxCandidates, needed * 10),
         excludeUrls,
+        onlySources,
       });
 
       const now = new Date().toISOString();

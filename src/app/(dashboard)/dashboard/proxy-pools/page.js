@@ -953,6 +953,36 @@ export default function ProxyPoolsPage() {
     }
   };
 
+  const handleBulkSourceNow = async (src) => {
+    if (!src?.url) return;
+    setSourceBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "bulk-source",
+          url: src.url,
+          type: src.type || "auto",
+          limit: 15,
+          maxCandidates: 150,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || "Failed to start bulk fetch from source");
+        return;
+      }
+      if (data.farm) setFarmState(data.farm);
+      setShowSourcesModal(false);
+      notify.success("Bulk Now dimulai dari source tersebut — hasil valid otomatis masuk ke tabel Unused.");
+    } catch {
+      notify.error("Failed to start bulk fetch from source");
+    } finally {
+      setSourceBusy(false);
+    }
+  };
+
   const handleDeleteCustomSource = async (id) => {
     setSourceBusy(true);
     try {
@@ -1726,15 +1756,28 @@ export default function ProxyPoolsPage() {
                     <p className="truncate font-mono text-text-main">{src.url}</p>
                     <span className="text-[10px] uppercase text-text-muted">{src.type || "auto"}</span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={sourceBusy}
-                    onClick={() => handleDeleteCustomSource(src.id)}
-                    className="rounded p-1 text-red-500 hover:bg-red-500/10"
-                    title="Delete source"
-                  >
-                    <span className="material-symbols-outlined text-[16px]">delete</span>
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      icon="bolt"
+                      disabled={sourceBusy || farmState?.running}
+                      onClick={() => handleBulkSourceNow(src)}
+                      title="Fetch, test, and import working proxies from this source now"
+                    >
+                      Bulk Now
+                    </Button>
+                    <button
+                      type="button"
+                      disabled={sourceBusy}
+                      onClick={() => handleDeleteCustomSource(src.id)}
+                      className="rounded p-1 text-red-500 hover:bg-red-500/10"
+                      title="Delete source"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">delete</span>
+                    </button>
+                  </div>
                 </div>
               ))
             )}
