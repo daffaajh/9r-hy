@@ -6,6 +6,8 @@ import {
 } from "@/lib/localDb";
 import { testSingleConnection } from "@/app/api/providers/[id]/test/testUtils.js";
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
+import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
+import { getKiroUsage } from "open-sse/services/usage/kiro.js";
 
 const BOOT_CHECK_DELAY_MS = 25 * 1000; // 25s after server startup
 const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
@@ -28,6 +30,8 @@ const PERMANENT_AUTH_PATTERNS = [
   "re-authenticate",
   "re-authorize",
   "this refresh token was already rejected",
+  "rejected the current token",
+  "kiro quota api rejected",
 ];
 
 const TRANSIENT_PATTERNS = [
@@ -188,6 +192,33 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
                 error: err?.message || "Test failed",
               }));
             }
+          }
+
+          // Kiro's testSingleConnection only checks local expiresAt without hitting Kiro's API.
+          // Perform a live quota probe through the connection's own proxy so rejected tokens are caught.
+          if (res.valid && conn.provider === "kiro" && conn.accessToken) {
+            try {
+              const latestConn = (await getProviderConnectionById(conn.id).catch(() => null)) || conn;
+              const proxyCfg = await resolveConnectionProxyConfig(latestConn.providerSpecificData || {});
+              const proxyOpts =
+                proxyCfg.connectionProxyEnabled || proxyCfg.vercelRelayUrl
+                  ? {
+                      connectionProxyEnabled: proxyCfg.connectionProxyEnabled === true,
+                      connectionProxyUrl: proxyCfg.connectionProxyUrl || "",
+                      connectionNoProxy: proxyCfg.connectionNoProxy || "",
+                      vercelRelayUrl: proxyCfg.vercelRelayUrl || "",
+                      strictProxy: proxyCfg.strictProxy === true,
+                    }
+                  : null;
+              const kiroUsage = await getKiroUsage(
+                latestConn.accessToken,
+                latestConn.providerSpecificData || {},
+                proxyOpts
+              ).catch(() => null);
+              if (kiroUsage?.message && isPermanentAccountFailure(kiroUsage.message)) {
+                res = { valid: false, error: kiroUsage.message };
+              }
+            } catch {}
           }
 
           checked += 1;

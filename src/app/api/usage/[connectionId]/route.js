@@ -9,6 +9,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
 import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
+import { isPermanentAccountFailure, disableDeadConnectionAndReleaseProxy } from "@/lib/network/connectionAutoCheck.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -177,6 +178,9 @@ export async function GET(request, { params }) {
         connection = result.connection;
       } catch (refreshError) {
         console.error("[Usage API] Credential refresh failed:", refreshError);
+        if (isPermanentAccountFailure(refreshError?.message)) {
+          await disableDeadConnectionAndReleaseProxy(connection, refreshError.message).catch(() => {});
+        }
         return Response.json({
           error: `Credential refresh failed: ${refreshError.message}`
         }, { status: 401 });
@@ -201,6 +205,13 @@ export async function GET(request, { params }) {
       } catch (retryError) {
         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
       }
+    }
+
+    // If quota API still reports a permanently rejected token (e.g. Kiro "rejected the current token"),
+    // auto-disable the dead connection and release its proxy back to Unused.
+    if (usage?.message && isPermanentAccountFailure(usage.message) && connection.isActive !== false) {
+      await disableDeadConnectionAndReleaseProxy(connection, usage.message).catch(() => {});
+      usage = { ...usage, autoDisabled: true };
     }
 
     if (isRateLimited) {
