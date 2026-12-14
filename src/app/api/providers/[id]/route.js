@@ -159,9 +159,40 @@ export async function PUT(request, { params }) {
       }
     }
 
+    // When disabling a connection (manual toggle OFF), automatically detach its proxy
+    // and release it back to Unused standby so active connections can use it.
+    let releasedProxyPoolId = null;
+    if (isActive === false) {
+      const currentPoolId =
+        updateData.providerSpecificData?.proxyPoolId ?? existing.providerSpecificData?.proxyPoolId ?? null;
+      if (currentPoolId && currentPoolId !== "__none__") {
+        releasedProxyPoolId = currentPoolId;
+        updateData.providerSpecificData = {
+          ...(updateData.providerSpecificData || existing.providerSpecificData || {}),
+        };
+        delete updateData.providerSpecificData.proxyPoolId;
+      }
+    }
+
     const updated = await updateProviderConnection(id, updateData);
 
-    return NextResponse.json({ connection: toProviderConnectionResponse(updated) });
+    if (releasedProxyPoolId) {
+      const { getProviderConnections, updateProxyPool } = await import("@/lib/localDb");
+      const allConns = await getProviderConnections().catch(() => []);
+      const stillUsedElsewhere = allConns.some(
+        (c) => c.id !== id && c.isActive !== false && c?.providerSpecificData?.proxyPoolId === releasedProxyPoolId
+      );
+      if (!stillUsedElsewhere) {
+        await updateProxyPool(releasedProxyPoolId, {
+          usageState: "unused",
+          boundConnectionId: null,
+          boundConnectionLabel: null,
+          isActive: true,
+        }).catch(() => {});
+      }
+    }
+
+    return NextResponse.json({ connection: toProviderConnectionResponse(updated), releasedProxyPoolId });
   } catch (error) {
     console.log("Error updating connection:", error);
     return NextResponse.json({ error: "Failed to update connection" }, { status: 500 });

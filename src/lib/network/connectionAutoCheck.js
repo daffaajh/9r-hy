@@ -146,6 +146,26 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
 
     try {
       const allConns = await getProviderConnections(provider ? { provider } : {}).catch(() => []);
+
+      // Sweep any ALREADY-disabled connections that still have a proxy bound,
+      // releasing their proxy back to Unused standby so no proxy is wasted on dead/disabled accounts.
+      let releasedFromDisabled = 0;
+      for (const conn of allConns) {
+        if (conn.isActive !== false) continue;
+        const pid = conn?.providerSpecificData?.proxyPoolId;
+        if (!pid || pid === "__none__") continue;
+        const { releasedProxyPoolId } = await disableDeadConnectionAndReleaseProxy(
+          conn,
+          conn.lastError || "Disabled connection"
+        );
+        if (releasedProxyPoolId) {
+          releasedFromDisabled += 1;
+          console.log(
+            `[AutoCheck] Released proxy ${releasedProxyPoolId} from disabled connection ${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 8)}) → Unused`
+          );
+        }
+      }
+
       const activeConns = allConns.filter((c) => c.isActive !== false);
 
       let checked = 0;
@@ -212,6 +232,7 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
         checked,
         healthy,
         disabled,
+        releasedFromDisabled,
         healedProxies,
         skippedTransient,
         elapsedMs: Date.now() - startedAt,
