@@ -217,6 +217,38 @@ function updateFarmState(patch) {
   return next;
 }
 
+function getApplyGreenStateObj() {
+  if (!globalThis._applyGreenState) {
+    globalThis._applyGreenState = {
+      running: false,
+      phase: "idle",
+      startedAt: 0,
+      finishedAt: 0,
+      totalTargets: 0,
+      processedTargets: 0,
+      testedCandidates: 0,
+      applied: 0,
+      deletedOldProxies: 0,
+      deletedDeadProxies: 0,
+      unassignedConnections: 0,
+      currentTarget: "",
+      lastResult: null,
+    };
+  }
+  return globalThis._applyGreenState;
+}
+
+function updateApplyGreenState(patch) {
+  Object.assign(getApplyGreenStateObj(), patch);
+}
+
+export function getApplyGreenProgress() {
+  const s = getApplyGreenStateObj();
+  const endTs = s.running ? Date.now() : (s.finishedAt || s.startedAt);
+  const elapsedSeconds = s.startedAt ? Math.max(0, Math.round((endTs - s.startedAt) / 1000)) : 0;
+  return { ...s, elapsedSeconds };
+}
+
 function isAutoHttpPool(pool) {
   return pool?.type === "http" && typeof pool?.name === "string" && pool.name.startsWith(AUTO_PROXY_PREFIX);
 }
@@ -681,156 +713,233 @@ export async function applyActiveProxiesOneToOne({
   providers = null,
   skipLiveVerify = false,
 } = {}) {
-  const [existingPools, allConnections] = await Promise.all([
-    getProxyPools().catch(() => []),
-    getProviderConnections().catch(() => []),
-  ]);
-
-  const activeConnections = allConnections.filter((c) => c.isActive !== false);
-  const poolById = new Map(existingPools.map((p) => [p.id, p]));
-  const claimedPoolIds = new Set();
-
-  const provFilter = Array.isArray(providers) && providers.length > 0
-    ? new Set(providers.map((p) => String(p).trim().toLowerCase()).filter(Boolean))
-    : null;
-  const connFilter = Array.isArray(connectionIds) && connectionIds.length > 0
-    ? new Set(connectionIds)
-    : null;
-  const hasExplicitSelection = Boolean(provFilter || connFilter);
-
-  const connectionsNeedingProxy = [];
-  const targetConnIdSet = new Set();
-
-  for (const conn of activeConnections) {
-    const pid = conn?.providerSpecificData?.proxyPoolId || null;
-    const pool = pid ? poolById.get(pid) : null;
-    const provMatch = provFilter ? provFilter.has(String(conn.provider || "").toLowerCase()) : false;
-    const connMatch = connFilter ? connFilter.has(conn.id) : false;
-
-    if (hasExplicitSelection) {
-      if (provMatch || connMatch) {
-        connectionsNeedingProxy.push(conn);
-        targetConnIdSet.add(conn.id);
-      } else if (pool && pool.isActive && pool.testStatus !== "error") {
-        claimedPoolIds.add(pool.id);
-      }
-      continue;
-    }
-
-    if (pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id)) {
-      claimedPoolIds.add(pool.id);
-    } else {
-      connectionsNeedingProxy.push(conn);
-      targetConnIdSet.add(conn.id);
-    }
+  if (globalThis._applyGreenInFlight) {
+    return globalThis._applyGreenInFlight;
   }
 
-  // Also protect any pool still referenced by non-target connections (strict 1:1 anti-sharing)
-  for (const conn of allConnections) {
-    if (targetConnIdSet.has(conn.id)) continue;
-    const pid = conn?.providerSpecificData?.proxyPoolId || null;
-    if (pid) claimedPoolIds.add(pid);
-  }
-
-  const idFilter = Array.isArray(proxyIds) && proxyIds.length > 0 ? new Set(proxyIds) : null;
-  const greenUnused = existingPools
-    .filter((p) => {
-      if (!p.proxyUrl) return false;
-      if (claimedPoolIds.has(p.id)) return false;
-      if (p.usageState === "used" || p.boundConnectionId) return false;
-      if (!p.isActive || p.testStatus !== "active") return false;
-      if (idFilter && !idFilter.has(p.id)) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      const ea = Number.isFinite(a.elapsedMs) ? a.elapsedMs : 999999;
-      const eb = Number.isFinite(b.elapsedMs) ? b.elapsedMs : 999999;
-      return ea - eb;
+  const task = (async () => {
+    updateApplyGreenState({
+      running: true,
+      phase: "preparing",
+      startedAt: Date.now(),
+      finishedAt: 0,
+      totalTargets: 0,
+      processedTargets: 0,
+      testedCandidates: 0,
+      applied: 0,
+      deletedOldProxies: 0,
+      deletedDeadProxies: 0,
+      unassignedConnections: 0,
+      currentTarget: "Loading connections & proxy pools...",
+      lastResult: null,
     });
 
-  const assignedProxyIds = new Set();
-  let applied = 0;
-  let deletedOldProxies = 0;
-  let deletedDeadProxies = 0;
+    try {
+      const [existingPools, allConnections] = await Promise.all([
+        getProxyPools().catch(() => []),
+        getProviderConnections().catch(() => []),
+      ]);
 
-  for (const conn of connectionsNeedingProxy) {
-    let liveProxy = null;
-    let liveElapsedMs = null;
+      const activeConnections = allConnections.filter((c) => c.isActive !== false);
+      const poolById = new Map(existingPools.map((p) => [p.id, p]));
+      const claimedPoolIds = new Set();
 
-    // Live-test candidates one-by-one until we find a working proxy (auto-deleting dead ones)
-    while (greenUnused.length > 0) {
-      const candidate = greenUnused.shift();
-      if (!candidate || assignedProxyIds.has(candidate.id) || claimedPoolIds.has(candidate.id)) {
-        continue;
+      const provFilter = Array.isArray(providers) && providers.length > 0
+        ? new Set(providers.map((p) => String(p).trim().toLowerCase()).filter(Boolean))
+        : null;
+      const connFilter = Array.isArray(connectionIds) && connectionIds.length > 0
+        ? new Set(connectionIds)
+        : null;
+      const hasExplicitSelection = Boolean(provFilter || connFilter);
+
+      const connectionsNeedingProxy = [];
+      const targetConnIdSet = new Set();
+
+      for (const conn of activeConnections) {
+        const pid = conn?.providerSpecificData?.proxyPoolId || null;
+        const pool = pid ? poolById.get(pid) : null;
+        const provMatch = provFilter ? provFilter.has(String(conn.provider || "").toLowerCase()) : false;
+        const connMatch = connFilter ? connFilter.has(conn.id) : false;
+
+        if (hasExplicitSelection) {
+          if (provMatch || connMatch) {
+            connectionsNeedingProxy.push(conn);
+            targetConnIdSet.add(conn.id);
+          } else if (pool && pool.isActive && pool.testStatus !== "error") {
+            claimedPoolIds.add(pool.id);
+          }
+          continue;
+        }
+
+        if (pool && pool.isActive && pool.testStatus !== "error" && !claimedPoolIds.has(pool.id)) {
+          claimedPoolIds.add(pool.id);
+        } else {
+          connectionsNeedingProxy.push(conn);
+          targetConnIdSet.add(conn.id);
+        }
       }
 
-      if (skipLiveVerify) {
-        liveProxy = candidate;
-        liveElapsedMs = Number.isFinite(candidate.elapsedMs) ? candidate.elapsedMs : null;
-        break;
+      // Also protect any pool still referenced by non-target connections (strict 1:1 anti-sharing)
+      for (const conn of allConnections) {
+        if (targetConnIdSet.has(conn.id)) continue;
+        const pid = conn?.providerSpecificData?.proxyPoolId || null;
+        if (pid) claimedPoolIds.add(pid);
       }
 
-      const probe = await testProxyUrl({
-        proxyUrl: candidate.proxyUrl,
-        testUrl: FARM_TEST_URL,
-        method: FARM_TEST_METHOD,
-        timeoutMs: 4500,
-      }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+      const idFilter = Array.isArray(proxyIds) && proxyIds.length > 0 ? new Set(proxyIds) : null;
+      const greenUnused = existingPools
+        .filter((p) => {
+          if (!p.proxyUrl) return false;
+          if (claimedPoolIds.has(p.id)) return false;
+          if (p.usageState === "used" || p.boundConnectionId) return false;
+          if (!p.isActive || p.testStatus !== "active") return false;
+          if (idFilter && !idFilter.has(p.id)) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const ea = Number.isFinite(a.elapsedMs) ? a.elapsedMs : 999999;
+          const eb = Number.isFinite(b.elapsedMs) ? b.elapsedMs : 999999;
+          return ea - eb;
+        });
 
-      if (probe?.ok) {
-        liveProxy = candidate;
-        liveElapsedMs = Number.isFinite(probe.elapsedMs) ? probe.elapsedMs : (candidate.elapsedMs ?? null);
-        break;
+      updateApplyGreenState({
+        phase: "testing",
+        totalTargets: connectionsNeedingProxy.length,
+        processedTargets: 0,
+      });
+
+      const assignedProxyIds = new Set();
+      let applied = 0;
+      let deletedOldProxies = 0;
+      let deletedDeadProxies = 0;
+      let testedCandidates = 0;
+      let processedTargets = 0;
+
+      for (const conn of connectionsNeedingProxy) {
+        updateApplyGreenState({ currentTarget: connLabel(conn) });
+        let liveProxy = null;
+        let liveElapsedMs = null;
+
+        // Live-test candidates one-by-one until we find a working proxy (auto-deleting dead ones)
+        while (greenUnused.length > 0) {
+          const candidate = greenUnused.shift();
+          if (!candidate || assignedProxyIds.has(candidate.id) || claimedPoolIds.has(candidate.id)) {
+            continue;
+          }
+
+          testedCandidates += 1;
+          updateApplyGreenState({ testedCandidates });
+
+          if (skipLiveVerify) {
+            liveProxy = candidate;
+            liveElapsedMs = Number.isFinite(candidate.elapsedMs) ? candidate.elapsedMs : null;
+            break;
+          }
+
+          const probe = await testProxyUrl({
+            proxyUrl: candidate.proxyUrl,
+            testUrl: FARM_TEST_URL,
+            method: FARM_TEST_METHOD,
+            timeoutMs: 4500,
+          }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+
+          if (probe?.ok) {
+            liveProxy = candidate;
+            liveElapsedMs = Number.isFinite(probe.elapsedMs) ? probe.elapsedMs : (candidate.elapsedMs ?? null);
+            break;
+          }
+
+          // Candidate failed live check -> permanently delete it and move to next candidate
+          await deleteProxyPool(candidate.id).catch(() => {});
+          deletedDeadProxies += 1;
+          updateApplyGreenState({ deletedDeadProxies });
+        }
+
+        if (!liveProxy) {
+          processedTargets = connectionsNeedingProxy.length;
+          updateApplyGreenState({
+            processedTargets,
+            unassignedConnections: Math.max(0, connectionsNeedingProxy.length - applied),
+          });
+          break;
+        }
+
+        // Permanently delete the old proxy bound to this target connection (unless still claimed by a non-target)
+        const oldPoolId = conn?.providerSpecificData?.proxyPoolId || null;
+        if (oldPoolId && oldPoolId !== liveProxy.id && !claimedPoolIds.has(oldPoolId)) {
+          await deleteProxyPool(oldPoolId).catch(() => {});
+          deletedOldProxies += 1;
+        }
+
+        // Bind strictly 1:1 to this connection
+        assignedProxyIds.add(liveProxy.id);
+        claimedPoolIds.add(liveProxy.id);
+
+        await updateProviderConnection(conn.id, {
+          providerSpecificData: {
+            ...(conn.providerSpecificData || {}),
+            proxyPoolId: liveProxy.id,
+            strictProxy: true,
+          },
+        });
+        await updateProxyPool(liveProxy.id, {
+          usageState: "used",
+          boundConnectionId: conn.id,
+          boundConnectionLabel: connLabel(conn),
+          isActive: true,
+          strictProxy: true,
+          testStatus: "active",
+          lastTestedAt: new Date().toISOString(),
+          lastError: null,
+          elapsedMs: liveElapsedMs,
+        }).catch(() => {});
+        applied += 1;
+        processedTargets += 1;
+        updateApplyGreenState({
+          applied,
+          processedTargets,
+          deletedOldProxies,
+          deletedDeadProxies,
+          unassignedConnections: Math.max(0, connectionsNeedingProxy.length - applied),
+        });
       }
 
-      // Candidate failed live check -> permanently delete it and move to next candidate
-      await deleteProxyPool(candidate.id).catch(() => {});
-      deletedDeadProxies += 1;
+      const result = {
+        ok: true,
+        applied,
+        deletedOldProxies,
+        deletedDeadProxies,
+        testedCandidates,
+        unassignedConnections: Math.max(0, connectionsNeedingProxy.length - applied),
+        totalTargets: connectionsNeedingProxy.length,
+        totalConnections: activeConnections.length,
+      };
+      updateApplyGreenState({
+        running: false,
+        phase: "done",
+        finishedAt: Date.now(),
+        currentTarget: "",
+        lastResult: result,
+      });
+      return result;
+    } catch (err) {
+      updateApplyGreenState({
+        running: false,
+        phase: "error",
+        finishedAt: Date.now(),
+        currentTarget: "",
+        lastResult: { ok: false, error: err?.message || "Apply green failed" },
+      });
+      throw err;
     }
+  })();
 
-    if (!liveProxy) break;
-
-    // Permanently delete the old proxy bound to this target connection (unless still claimed by a non-target)
-    const oldPoolId = conn?.providerSpecificData?.proxyPoolId || null;
-    if (oldPoolId && oldPoolId !== liveProxy.id && !claimedPoolIds.has(oldPoolId)) {
-      await deleteProxyPool(oldPoolId).catch(() => {});
-      deletedOldProxies += 1;
-    }
-
-    // Bind strictly 1:1 to this connection
-    assignedProxyIds.add(liveProxy.id);
-    claimedPoolIds.add(liveProxy.id);
-
-    await updateProviderConnection(conn.id, {
-      providerSpecificData: {
-        ...(conn.providerSpecificData || {}),
-        proxyPoolId: liveProxy.id,
-        strictProxy: true,
-      },
-    });
-    await updateProxyPool(liveProxy.id, {
-      usageState: "used",
-      boundConnectionId: conn.id,
-      boundConnectionLabel: connLabel(conn),
-      isActive: true,
-      strictProxy: true,
-      testStatus: "active",
-      lastTestedAt: new Date().toISOString(),
-      lastError: null,
-      elapsedMs: liveElapsedMs,
-    }).catch(() => {});
-    applied += 1;
+  globalThis._applyGreenInFlight = task;
+  try {
+    return await task;
+  } finally {
+    globalThis._applyGreenInFlight = null;
   }
-
-  return {
-    ok: true,
-    applied,
-    deletedOldProxies,
-    deletedDeadProxies,
-    unassignedConnections: Math.max(0, connectionsNeedingProxy.length - applied),
-    totalTargets: connectionsNeedingProxy.length,
-    totalConnections: activeConnections.length,
-  };
 }
 
 /**

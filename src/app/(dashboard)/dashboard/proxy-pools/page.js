@@ -64,7 +64,9 @@ export default function ProxyPoolsPage() {
   const [applyScope, setApplyScope] = useState("provider"); // "provider" | "connection"
   const [selectedApplyProviders, setSelectedApplyProviders] = useState([]);
   const [selectedConnIds, setSelectedConnIds] = useState([]);
+  const [applyProgress, setApplyProgress] = useState(null);
   const wasFarmRunningRef = useRef(false);
+  const wasApplyRunningRef = useRef(false);
   const [deploying, setDeploying] = useState(false);
   const [testingId, setTestingId] = useState(null);
   const [selectedPoolIds, setSelectedIds] = useState([]);
@@ -140,6 +142,12 @@ export default function ProxyPoolsPage() {
             setAutoFetching(true);
           }
         }
+        if (data.applyProgress) {
+          setApplyProgress(data.applyProgress);
+          if (data.applyProgress.running) {
+            wasApplyRunningRef.current = true;
+          }
+        }
         return data;
       })
       .catch(() => null);
@@ -151,7 +159,7 @@ export default function ProxyPoolsPage() {
   }, [fetchProxyPools, refreshAutoFetchMeta]);
 
   useEffect(() => {
-    if (!autoFetching && !farmState?.running) return;
+    if (!autoFetching && !farmState?.running && !applyProgress?.running) return;
     const timer = setInterval(async () => {
       const data = await refreshAutoFetchMeta();
       if (data?.farm && !data.farm.running && wasFarmRunningRef.current) {
@@ -173,9 +181,25 @@ export default function ProxyPoolsPage() {
           );
         }
       }
+      if (data?.applyProgress && !data.applyProgress.running && wasApplyRunningRef.current) {
+        wasApplyRunningRef.current = false;
+        await fetchProxyPools();
+        const r = data.applyProgress.lastResult || data.applyProgress;
+        if (data.applyProgress.phase === "error") {
+          notify.error(r.error || "Apply green proxies gagal");
+        } else {
+          const extra = [];
+          if (r.deletedOldProxies > 0) extra.push(`${r.deletedOldProxies} proxy lama dihapus`);
+          if (r.deletedDeadProxies > 0) extra.push(`${r.deletedDeadProxies} proxy mati auto-delete`);
+          extra.push(`${r.unassignedConnections || 0} belum kebagian`);
+          notify.success(
+            `Apply 1:1 selesai (${data.applyProgress.elapsedSeconds || 0}s): ${r.applied || 0} terpasang (${extra.join(", ")})`
+          );
+        }
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, [autoFetching, farmState?.running, refreshAutoFetchMeta, fetchProxyPools, notify]);
+  }, [autoFetching, farmState?.running, applyProgress?.running, refreshAutoFetchMeta, fetchProxyPools, notify]);
 
   const resetForm = () => {
     setEditingProxyPool(null);
@@ -848,21 +872,20 @@ export default function ProxyPoolsPage() {
         return;
       }
       setShowApplyModal(false);
-      await fetchProxyPools();
-      await refreshAutoFetchMeta();
       clearSelection();
       if (isMove) {
+        await fetchProxyPools();
+        await refreshAutoFetchMeta();
         notify.success(
           `Berhasil memindahkan ${data.moved || 0} proxy ke provider tujuan`
         );
       } else {
-        const extra = [];
-        if (data.deletedOldProxies > 0) extra.push(`${data.deletedOldProxies} proxy lama dihapus`);
-        if (data.deletedDeadProxies > 0) extra.push(`${data.deletedDeadProxies} proxy mati auto-delete`);
-        extra.push(`${data.unassignedConnections || 0} belum kebagian`);
-        notify.success(
-          `Applied ${data.applied || 0} proxy hijau 1:1 (${extra.join(", ")})`
-        );
+        if (data.applyProgress) {
+          setApplyProgress({ ...data.applyProgress, running: true });
+          wasApplyRunningRef.current = true;
+        }
+        await refreshAutoFetchMeta();
+        notify.success("Apply Green 1:1 berjalan di latar belakang — aman di-refresh, pantau di progress bar.");
       }
     } catch {
       notify.error(isMove ? "Gagal memindahkan proxy" : "Failed to apply green proxies 1:1");
@@ -1162,6 +1185,48 @@ export default function ProxyPoolsPage() {
                 Waktu Search: {farmState?.elapsedSeconds || 0}s
               </span>
             </div>
+          </div>
+        )}
+        {(applyProgress?.running || (applyProgress && applyProgress.phase === "done" && (applyProgress.applied > 0 || applyProgress.deletedDeadProxies > 0))) && (
+          <div className="mb-4 flex flex-col gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/5 px-3 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="font-semibold uppercase text-emerald-500">
+                  {applyProgress.running ? "Applying Green 1:1 (Background)" : "Last Apply 1:1"}
+                </span>
+                <span className="tabular-nums text-text-main">
+                  Target: {applyProgress.processedTargets || 0} / {applyProgress.totalTargets || 0}
+                </span>
+                <Badge variant="success">Applied: {applyProgress.applied || 0}</Badge>
+                <Badge variant="info">Tested: {applyProgress.testedCandidates || 0}</Badge>
+                {(applyProgress.deletedDeadProxies || 0) > 0 && (
+                  <Badge variant="error">Dead Deleted: {applyProgress.deletedDeadProxies}</Badge>
+                )}
+                {(applyProgress.deletedOldProxies || 0) > 0 && (
+                  <Badge variant="default">Old Deleted: {applyProgress.deletedOldProxies}</Badge>
+                )}
+              </div>
+              <span className="font-medium tabular-nums text-text-muted">
+                Waktu: {applyProgress.elapsedSeconds || 0}s
+              </span>
+            </div>
+            {applyProgress.running && (
+              <>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                    style={{
+                      width: `${applyProgress.totalTargets > 0 ? Math.min(100, Math.round(((applyProgress.processedTargets || 0) / applyProgress.totalTargets) * 100)) : 10}%`,
+                    }}
+                  />
+                </div>
+                {applyProgress.currentTarget && (
+                  <p className="truncate text-[11px] text-text-muted">
+                    Sedang test &amp; pasang ke: <span className="font-mono text-text-main">{applyProgress.currentTarget}</span>
+                  </p>
+                )}
+              </>
+            )}
           </div>
         )}
         <div className="mb-4 flex flex-wrap items-center gap-2">

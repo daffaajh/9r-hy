@@ -4,6 +4,7 @@ import {
   applyActiveProxiesOneToOne,
   BUILTIN_SOURCE_COUNT,
   farmProxies,
+  getApplyGreenProgress,
   getFarmProgress,
   moveProxiesToConnections,
   runAutoHttpProxyCycle,
@@ -45,6 +46,7 @@ export async function GET() {
       customSources: Array.isArray(settings?.customProxySources) ? settings.customProxySources : [],
       connections: activeConns,
       farm: getFarmProgress(),
+      applyProgress: getApplyGreenProgress(),
     });
   } catch (error) {
     console.log("Error reading auto HTTP proxy settings:", error);
@@ -102,12 +104,18 @@ export async function POST(request) {
     }
 
     if (body?.action === "apply-green") {
-      const result = await applyActiveProxiesOneToOne({
-        proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : null,
-        connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : null,
-        providers: Array.isArray(body?.providers) ? body.providers : null,
+      if (!getApplyGreenProgress().running) {
+        void applyActiveProxiesOneToOne({
+          proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : null,
+          connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : null,
+          providers: Array.isArray(body?.providers) ? body.providers : null,
+        }).catch((err) => console.warn("[AutoHttpProxy] Background apply-green failed:", err?.message || err));
+      }
+      return NextResponse.json({
+        ok: true,
+        started: true,
+        applyProgress: getApplyGreenProgress(),
       });
-      return NextResponse.json(result);
     }
 
     if (body?.action === "move") {
