@@ -99,12 +99,9 @@ export async function resolveConnectionProxyConfig(
         proxyPool.isActive === true &&
         proxyUrl;
 
-      // Default to strictProxy=true whenever a connection is bound to a proxy pool
-      // (including Batch Imported proxies) so dead proxies NEVER leak direct server IP.
+      // Respect explicit strictProxy on either the proxy pool or the connection
       const effectiveStrictProxy =
-        providerSpecificData?.strictProxy === false
-          ? false
-          : true;
+        proxyPool?.strictProxy === true || providerSpecificData?.strictProxy === true;
       poolStrictProxy = effectiveStrictProxy;
 
       if (isValidPool) {

@@ -311,7 +311,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const parsedAttemptTimeout = Number(process.env.ACCOUNT_ATTEMPT_TIMEOUT_MS);
   const attemptTimeoutMs = Number.isFinite(parsedAttemptTimeout) && parsedAttemptTimeout >= 1000
     ? Math.floor(parsedAttemptTimeout)
-    : 8000;
+    : 45000;
 
   let round = 1;
   let excludeConnectionIds = new Set();

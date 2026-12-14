@@ -1108,7 +1108,6 @@ export function isStrictProxyFailure(status, error) {
   if (msg.includes("[proxyfetch]")) return true;
   if (msg.includes("strictproxy")) return true;
   if (msg.includes("proxy required but failed")) return true;
-  if (msg.includes("self_signed_cert_in_chain") || msg.includes("unable_to_verify_leaf_signature")) return true;
   if ((Number(status) === 502 || Number(status) === 504) && msg.includes("proxy")) return true;
   return false;
 }

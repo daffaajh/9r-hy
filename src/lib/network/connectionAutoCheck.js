@@ -10,32 +10,24 @@ import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/
 const BOOT_CHECK_DELAY_MS = 25 * 1000; // 25s after server startup
 const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
+// Only unambiguous, permanently dead auth/account errors should auto-disable a connection.
+// Never include generic 403/401/expired/rejected because proxy/WAF blocks and normal token refreshes
+// can emit those on completely healthy accounts.
 const PERMANENT_AUTH_PATTERNS = [
   "access_denied",
-  "access denied",
   "invalid_grant",
   "invalid_api_key",
   "invalid api key",
-  "invalid key",
-  "unauthorized",
-  "forbidden",
-  "rejected",
+  "api key not valid",
+  "account disabled",
+  "account suspended",
+  "account has been suspended",
+  "account banned",
+  "token has been revoked",
   "revoked",
-  "suspended",
-  "banned",
   "re-authenticate",
   "re-authorize",
-  "reauthorize",
-  "token expired",
-  "refresh token",
-  "account disabled",
-  "not authorized",
-  "permission denied",
-  "authentication failed",
-  "api key not valid",
-  "expired",
-  "401",
-  "403",
+  "this refresh token was already rejected",
 ];
 
 const TRANSIENT_PATTERNS = [
@@ -204,7 +196,7 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
             continue;
           }
 
-          if (isPermanentAccountFailure(res.error) || conn.testStatus === "unavailable") {
+          if (isPermanentAccountFailure(res.error)) {
             const reason = String(res.error || "Account unavailable").slice(0, 240);
             const { releasedProxyPoolId } = await disableDeadConnectionAndReleaseProxy(conn, reason);
             disabled += 1;
