@@ -61,6 +61,8 @@ export default function ProxyPoolsPage() {
   const [showApplyModal, setShowApplyModal] = useState(false);
   const [assignModalMode, setAssignModalMode] = useState("apply");
   const [assignModalProxyIds, setAssignModalProxyIds] = useState([]);
+  const [applyScope, setApplyScope] = useState("provider"); // "provider" | "connection"
+  const [selectedApplyProviders, setSelectedApplyProviders] = useState([]);
   const [selectedConnIds, setSelectedConnIds] = useState([]);
   const wasFarmRunningRef = useRef(false);
   const [deploying, setDeploying] = useState(false);
@@ -793,10 +795,12 @@ export default function ProxyPoolsPage() {
     setSelectedIds(greenIds);
     setAssignModalMode("apply");
     setAssignModalProxyIds(greenIds);
+    setApplyScope("provider");
     const meta = await refreshAutoFetchMeta();
     const conns = meta?.connections || providerConnections;
     const withoutProxy = conns.filter((c) => !c.proxyPoolId).map((c) => c.id);
     setSelectedConnIds(withoutProxy.length > 0 ? withoutProxy : conns.map((c) => c.id));
+    setSelectedApplyProviders([]);
     setShowApplyModal(true);
   };
 
@@ -808,6 +812,7 @@ export default function ProxyPoolsPage() {
     }
     setAssignModalMode("move");
     setAssignModalProxyIds(ids);
+    setApplyScope("connection");
     const meta = await refreshAutoFetchMeta();
     const conns = meta?.connections || providerConnections;
     const withoutProxy = conns.filter((c) => !c.proxyPoolId).map((c) => c.id);
@@ -815,13 +820,15 @@ export default function ProxyPoolsPage() {
     setShowApplyModal(true);
   };
 
-  const handleApplyGreenOneToOne = async (customConnIds = null) => {
+  const handleApplyGreenOneToOne = async (customConnIds = null, customProviders = null) => {
     const isMove = assignModalMode === "move";
     const targetProxyIds = isMove
       ? assignModalProxyIds
       : (assignModalProxyIds.length > 0
         ? assignModalProxyIds
-        : selectedIds.filter((id) => greenUnusedPools.some((p) => p.id === id)));
+        : selectedPoolIds.filter((id) => greenUnusedPools.some((p) => p.id === id)));
+
+    const useProviders = !isMove && applyScope === "provider" && Array.isArray(customProviders) && customProviders.length > 0;
 
     setBulkBusy(true);
     try {
@@ -831,7 +838,8 @@ export default function ProxyPoolsPage() {
         body: JSON.stringify({
           action: isMove ? "move" : "apply-green",
           proxyIds: targetProxyIds.length > 0 ? targetProxyIds : null,
-          connectionIds: Array.isArray(customConnIds) ? customConnIds : null,
+          providers: useProviders ? customProviders : null,
+          connectionIds: !useProviders && Array.isArray(customConnIds) ? customConnIds : null,
         }),
       });
       const data = await res.json();
@@ -848,8 +856,12 @@ export default function ProxyPoolsPage() {
           `Berhasil memindahkan ${data.moved || 0} proxy ke provider tujuan`
         );
       } else {
+        const extra = [];
+        if (data.deletedOldProxies > 0) extra.push(`${data.deletedOldProxies} proxy lama dihapus`);
+        if (data.deletedDeadProxies > 0) extra.push(`${data.deletedDeadProxies} proxy mati auto-delete`);
+        extra.push(`${data.unassignedConnections || 0} belum kebagian`);
         notify.success(
-          `Applied ${data.applied || 0} green proxies 1:1 (${data.unassignedConnections || 0} belum kebagian)`
+          `Applied ${data.applied || 0} proxy hijau 1:1 (${extra.join(", ")})`
         );
       }
     } catch {
@@ -1472,97 +1484,203 @@ export default function ProxyPoolsPage() {
           <p className="text-xs text-text-muted">
             {assignModalMode === "move"
               ? "Pilih provider / API key / OAuth tujuan. Proxy akan otomatis dilepas dari provider lama dan dipindahkan 1:1 ke provider tujuan."
-              : "Pilih provider / API key / OAuth yang mau dipasangi proxy hijau 1:1. Jika jumlah proxy hijau lebih sedikit, sisanya tidak kebagian."}
+              : "Setiap proxy hijau akan di-test live dulu sebelum dipasang (yang mati otomatis dihapus & diganti). Proxy lama pada target otomatis dihapus, dan dijamin ketat 1 proxy = 1 API key/OAuth (tidak pernah dipakai ramean)."}
           </p>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setSelectedConnIds(providerConnections.filter((c) => !c.proxyPoolId).map((c) => c.id))}
-            >
-              Select No-Proxy ({providerConnections.filter((c) => !c.proxyPoolId).length})
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setSelectedConnIds(providerConnections.map((c) => c.id))}
-            >
-              Select All ({providerConnections.length})
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setSelectedConnIds([])}>
-              Clear
-            </Button>
-          </div>
-          {providerConnections.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {Array.from(new Set(providerConnections.map((c) => c.provider))).map((prov) => {
-                const provIds = providerConnections.filter((c) => c.provider === prov && !c.proxyPoolId).map((c) => c.id);
-                const allProvIds = providerConnections.filter((c) => c.provider === prov).map((c) => c.id);
-                const targetIds = provIds.length > 0 ? provIds : allProvIds;
-                return (
-                  <button
-                    key={prov}
-                    type="button"
-                    onClick={() => setSelectedConnIds(targetIds)}
-                    className="rounded-full border border-border px-2.5 py-0.5 text-[11px] font-medium text-text-main hover:border-primary hover:text-primary"
-                  >
-                    + {prov} ({targetIds.length})
-                  </button>
-                );
-              })}
+
+          {assignModalMode === "apply" && (
+            <div className="flex items-center gap-1.5 rounded-xl bg-black/5 p-1 dark:bg-white/5">
+              <button
+                type="button"
+                onClick={() => setApplyScope("provider")}
+                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  applyScope === "provider"
+                    ? "bg-primary text-white shadow-xs"
+                    : "text-text-muted hover:text-text-main"
+                }`}
+              >
+                Pilih Provider (Semua Koneksi)
+              </button>
+              <button
+                type="button"
+                onClick={() => setApplyScope("connection")}
+                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  applyScope === "connection"
+                    ? "bg-primary text-white shadow-xs"
+                    : "text-text-muted hover:text-text-main"
+                }`}
+              >
+                Pilih Provider + API Key / OAuth
+              </button>
             </div>
           )}
-          <div className="max-h-64 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60">
-            {providerConnections.length === 0 ? (
-              <p className="py-6 text-center text-xs text-text-muted">No active provider connections found.</p>
-            ) : (
-              providerConnections.map((conn) => {
-                const checked = selectedConnIds.includes(conn.id);
-                return (
-                  <label
-                    key={conn.id}
-                    className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) => {
-                          if (e.target.checked) setSelectedConnIds((prev) => [...prev, conn.id]);
-                          else setSelectedConnIds((prev) => prev.filter((id) => id !== conn.id));
-                        }}
-                        className="size-4 rounded border-black/20 dark:border-white/20"
-                      />
-                      <span className="font-medium text-text-main truncate">{conn.provider}</span>
-                      <span className="text-text-muted truncate">({conn.name})</span>
-                    </div>
-                    <Badge variant={conn.proxyPoolId ? "info" : "default"}>
-                      {conn.proxyPoolId ? "Has Proxy" : "No Proxy"}
-                    </Badge>
-                  </label>
-                );
-              })
-            )}
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => setShowApplyModal(false)} disabled={bulkBusy}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              loading={bulkBusy}
-              disabled={
-                bulkBusy ||
-                selectedConnIds.length === 0 ||
-                (assignModalMode === "move" ? assignModalProxyIds.length === 0 : greenUnusedPools.length === 0)
-              }
-              onClick={() => handleApplyGreenOneToOne(selectedConnIds)}
-            >
-              {assignModalMode === "move"
-                ? `Move / Assign (${Math.min(selectedConnIds.length, assignModalProxyIds.length)})`
-                : `Apply 1:1 (${Math.min(selectedConnIds.length, greenUnusedPools.length)})`}
-            </Button>
-          </div>
+
+          {assignModalMode === "apply" && applyScope === "provider" ? (
+            (() => {
+              const uniqueProviders = Array.from(new Set(providerConnections.map((c) => c.provider))).sort();
+              const targetCount = providerConnections.filter((c) => selectedApplyProviders.includes(c.provider)).length;
+              return (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setSelectedApplyProviders(uniqueProviders)}
+                    >
+                      Select All Providers ({uniqueProviders.length})
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setSelectedApplyProviders([])}>
+                      Clear
+                    </Button>
+                  </div>
+                  <div className="max-h-64 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60">
+                    {uniqueProviders.length === 0 ? (
+                      <p className="py-6 text-center text-xs text-text-muted">No active providers found.</p>
+                    ) : (
+                      uniqueProviders.map((prov) => {
+                        const provConns = providerConnections.filter((c) => c.provider === prov);
+                        const withProxyCount = provConns.filter((c) => !!c.proxyPoolId).length;
+                        const checked = selectedApplyProviders.includes(prov);
+                        return (
+                          <label
+                            key={prov}
+                            className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-xs hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) setSelectedApplyProviders((prev) => [...prev, prov]);
+                                  else setSelectedApplyProviders((prev) => prev.filter((p) => p !== prov));
+                                }}
+                                className="size-4 rounded border-black/20 dark:border-white/20"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-semibold text-text-main truncate">{prov}</div>
+                                <div className="text-[11px] text-text-muted">
+                                  {provConns.length} koneksi aktif ({withProxyCount} punya proxy lama → akan diganti &amp; dihapus)
+                                </div>
+                              </div>
+                            </div>
+                            <Badge variant={checked ? "success" : "default"}>
+                              {provConns.length} key
+                            </Badge>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => setShowApplyModal(false)} disabled={bulkBusy}>
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      loading={bulkBusy}
+                      disabled={bulkBusy || selectedApplyProviders.length === 0 || greenUnusedPools.length === 0}
+                      onClick={() => handleApplyGreenOneToOne(null, selectedApplyProviders)}
+                    >
+                      {bulkBusy
+                        ? "Testing & Applying..."
+                        : `Test & Apply 1:1 (${Math.min(targetCount, greenUnusedPools.length)} / ${targetCount})`}
+                    </Button>
+                  </div>
+                </>
+              );
+            })()
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setSelectedConnIds(providerConnections.filter((c) => !c.proxyPoolId).map((c) => c.id))}
+                >
+                  Select No-Proxy ({providerConnections.filter((c) => !c.proxyPoolId).length})
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setSelectedConnIds(providerConnections.map((c) => c.id))}
+                >
+                  Select All ({providerConnections.length})
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setSelectedConnIds([])}>
+                  Clear
+                </Button>
+              </div>
+              {providerConnections.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {Array.from(new Set(providerConnections.map((c) => c.provider))).map((prov) => {
+                    const allProvIds = providerConnections.filter((c) => c.provider === prov).map((c) => c.id);
+                    return (
+                      <button
+                        key={prov}
+                        type="button"
+                        onClick={() => setSelectedConnIds(allProvIds)}
+                        className="rounded-full border border-border px-2.5 py-0.5 text-[11px] font-medium text-text-main hover:border-primary hover:text-primary"
+                      >
+                        + {prov} ({allProvIds.length})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="max-h-64 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60">
+                {providerConnections.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-text-muted">No active provider connections found.</p>
+                ) : (
+                  providerConnections.map((conn) => {
+                    const checked = selectedConnIds.includes(conn.id);
+                    return (
+                      <label
+                        key={conn.id}
+                        className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) setSelectedConnIds((prev) => [...prev, conn.id]);
+                              else setSelectedConnIds((prev) => prev.filter((id) => id !== conn.id));
+                            }}
+                            className="size-4 rounded border-black/20 dark:border-white/20"
+                          />
+                          <span className="font-medium text-text-main truncate">{conn.provider}</span>
+                          <span className="text-text-muted truncate">({conn.name})</span>
+                        </div>
+                        <Badge variant={conn.proxyPoolId ? "info" : "default"}>
+                          {conn.proxyPoolId ? "Has Proxy" : "No Proxy"}
+                        </Badge>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button size="sm" variant="ghost" onClick={() => setShowApplyModal(false)} disabled={bulkBusy}>
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  loading={bulkBusy}
+                  disabled={
+                    bulkBusy ||
+                    selectedConnIds.length === 0 ||
+                    (assignModalMode === "move" ? assignModalProxyIds.length === 0 : greenUnusedPools.length === 0)
+                  }
+                  onClick={() => handleApplyGreenOneToOne(selectedConnIds, null)}
+                >
+                  {bulkBusy
+                    ? "Testing & Applying..."
+                    : assignModalMode === "move"
+                      ? `Move / Assign (${Math.min(selectedConnIds.length, assignModalProxyIds.length)})`
+                      : `Test & Apply 1:1 (${Math.min(selectedConnIds.length, greenUnusedPools.length)})`}
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       </Modal>
 

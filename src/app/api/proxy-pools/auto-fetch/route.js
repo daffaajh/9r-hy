@@ -89,6 +89,7 @@ export async function POST(request) {
       const result = await applyActiveProxiesOneToOne({
         proxyIds: Array.isArray(body?.proxyIds) ? body.proxyIds : null,
         connectionIds: Array.isArray(body?.connectionIds) ? body.connectionIds : null,
+        providers: Array.isArray(body?.providers) ? body.providers : null,
       });
       return NextResponse.json(result);
     }
