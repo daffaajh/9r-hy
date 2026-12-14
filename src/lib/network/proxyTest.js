@@ -42,7 +42,12 @@ export async function testProxyUrl({ proxyUrl, testUrl, timeoutMs, method } = {}
 
   try {
     try {
-      dispatcher = new ProxyAgent({ uri: normalizedProxyUrl });
+      // Enforce strict TLS certificate verification so MITM / self-signed proxies
+      // (SELF_SIGNED_CERT_IN_CHAIN) are rejected instead of entering the healthy pool.
+      dispatcher = new ProxyAgent({
+        uri: normalizedProxyUrl,
+        requestTls: { rejectUnauthorized: true },
+      });
     } catch (err) {
       return {
         ok: false,

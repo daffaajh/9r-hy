@@ -99,7 +99,13 @@ export async function resolveConnectionProxyConfig(
         proxyPool.isActive === true &&
         proxyUrl;
 
-      poolStrictProxy = proxyPool?.strictProxy === true;
+      // Default to strictProxy=true whenever a connection is bound to a proxy pool
+      // (including Batch Imported proxies) so dead proxies NEVER leak direct server IP.
+      const effectiveStrictProxy =
+        providerSpecificData?.strictProxy === false
+          ? false
+          : true;
+      poolStrictProxy = effectiveStrictProxy;
 
       if (isValidPool) {
         /**
@@ -117,7 +123,7 @@ export async function resolveConnectionProxyConfig(
             connectionProxyUrl: "",
             connectionNoProxy: noProxy,
 
-            strictProxy: proxyPool.strictProxy === true,
+            strictProxy: effectiveStrictProxy,
 
             vercelRelayUrl: proxyUrl, // Still mapped to vercelRelayUrl in the unified payload since they use the exact same header spec
           };
@@ -136,7 +142,7 @@ export async function resolveConnectionProxyConfig(
           connectionProxyUrl: proxyUrl,
           connectionNoProxy: noProxy,
 
-          strictProxy: proxyPool.strictProxy === true,
+          strictProxy: effectiveStrictProxy,
         };
       }
     }
