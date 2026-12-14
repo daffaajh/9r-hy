@@ -1,6 +1,8 @@
 // Re-export from open-sse with local logger
 import * as log from "../utils/logger.js";
 import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
+import { resolveConnectionProxyConfig } from "../../lib/network/connectionProxy.js";
+import { runWithProxyContext } from "open-sse/utils/proxyFetch.js";
 import {
   getProjectIdForConnection,
   invalidateProjectId,
@@ -266,7 +268,20 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
       lastRefreshAt: creds.lastRefreshAt || null,
     });
 
-    const newCreds = await _refreshProviderCredentials(provider, creds, log);
+    const resolvedProxy = await resolveConnectionProxyConfig(creds.providerSpecificData || {}).catch(() => null);
+    const proxyOpts = resolvedProxy?.connectionProxyEnabled || resolvedProxy?.vercelRelayUrl
+      ? {
+          connectionProxyEnabled: resolvedProxy.connectionProxyEnabled === true,
+          connectionProxyUrl: resolvedProxy.connectionProxyUrl || "",
+          connectionNoProxy: resolvedProxy.connectionNoProxy || "",
+          vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+          strictProxy: resolvedProxy.strictProxy === true,
+        }
+      : null;
+
+    const newCreds = await runWithProxyContext(proxyOpts, () =>
+      _refreshProviderCredentials(provider, creds, log)
+    );
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
       const mergedCreds = {
         ...newCreds,

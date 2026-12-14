@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable } from "stream";
 import {
   MEMORY_CONFIG,
@@ -480,7 +481,19 @@ async function createBypassRequest(parsedUrl, realIP, options) {
   });
 }
 
+const proxyContextStorage = new AsyncLocalStorage();
+
+/**
+ * Run an async function with connection-scoped proxy options bound to AsyncLocalStorage,
+ * so any downstream `fetch()` (including OAuth token refresh) routes through the account's own proxy.
+ */
+export function runWithProxyContext(proxyOptions, fn) {
+  if (!proxyOptions) return fn();
+  return proxyContextStorage.run(proxyOptions, fn);
+}
+
 export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
+  proxyOptions = proxyOptions || proxyContextStorage.getStore() || null;
   // Keep the spoofed Claude Code version current (new models require a minimum CLI version).
   // Refresh in the background: the request uses the version already known, so an
   // unreachable npm registry can never add latency to the chat path.
