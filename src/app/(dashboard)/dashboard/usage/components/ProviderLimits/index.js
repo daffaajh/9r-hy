@@ -227,10 +227,64 @@ export default function ProviderLimits() {
     eligibleConnections: 0,
     providerFilteredConnections: 0,
   });
+  const [allSummaryConnections, setAllSummaryConnections] = useState([]);
+  const [allSummaryQuotas, setAllSummaryQuotas] = useState({});
 
   const intervalRef = useRef(null);
   const countdownRef = useRef(null);
   const tickCountRef = useRef(0);
+  const quotaDataRef = useRef({});
+  useEffect(() => {
+    quotaDataRef.current = quotaData;
+  }, [quotaData]);
+
+  // Fetch ALL eligible connections across all pages for the Total Quota summary cards,
+  // and lazily load quota for off-page connections in the background (without changing pagination).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const params = new URLSearchParams({
+          page: "1",
+          pageSize: "500",
+          accountStatus: accountFilter,
+          sort: "priority",
+        });
+        if (providerFilter !== "all") params.set("provider", providerFilter);
+        const res = await fetch(`/api/providers/client?${params.toString()}`, { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const allList = Array.isArray(data.connections) ? data.connections : [];
+        if (cancelled) return;
+        setAllSummaryConnections(allList);
+
+        // Fetch quota only for connections not already loaded in current page's quotaData
+        const missing = allList.filter((c) => !quotaDataRef.current[c.id]);
+        if (missing.length === 0) return;
+
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < missing.length && !cancelled) {
+            const conn = missing[cursor++];
+            if (!conn || quotaDataRef.current[conn.id]) continue;
+            try {
+              const r = await fetch(`/api/usage/${conn.id}`, { cache: "no-store" });
+              if (!r.ok || cancelled) continue;
+              const raw = await r.json();
+              const parsed = parseQuotaData(conn.provider, raw);
+              if (!cancelled && parsed) {
+                setAllSummaryQuotas((prev) => ({ ...prev, [conn.id]: parsed }));
+              }
+            } catch {}
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, missing.length) }, worker));
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [accountFilter, providerFilter, connections.length]);
 
   const fetchConnections = useCallback(
     async (targetPage = page) => {
@@ -1115,7 +1169,8 @@ export default function ProviderLimits() {
           return Number(val.toFixed(2)).toLocaleString(undefined, { maximumFractionDigits: 2 });
         };
 
-        for (const conn of sortedConnections) {
+        const summaryConns = allSummaryConnections.length > 0 ? allSummaryConnections : sortedConnections;
+        for (const conn of summaryConns) {
           const pid = conn.provider;
           if (!pid) continue;
           if (!providerMap.has(pid)) {
@@ -1131,7 +1186,7 @@ export default function ProviderLimits() {
           entry.totalAccounts += 1;
           if (conn.isActive !== false) entry.activeAccounts += 1;
 
-          const qList = quotaData[conn.id]?.quotas || [];
+          const qList = (quotaData[conn.id] || allSummaryQuotas[conn.id])?.quotas || [];
           const visible = filterQuotasByVisibility(pid, qList, quotaVisibility);
           let hasNumeric = false;
           for (const q of visible) {
