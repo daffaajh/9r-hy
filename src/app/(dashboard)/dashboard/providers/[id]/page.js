@@ -82,6 +82,16 @@ export default function ProviderDetailPage() {
   const [connSearch, setConnSearch] = useState("");
   const [addProxyProgress, setAddProxyProgress] = useState(null);
   const [addProxyBusy, setAddProxyBusy] = useState(false);
+  const addProxyPollRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (addProxyPollRef.current) {
+        clearInterval(addProxyPollRef.current);
+        addProxyPollRef.current = null;
+      }
+    };
+  }, []);
   const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
@@ -866,20 +876,23 @@ export default function ProviderDetailPage() {
         return;
       }
       if (data.applyProgress) setAddProxyProgress({ ...data.applyProgress, running: true });
-      const poll = setInterval(async () => {
+      if (addProxyPollRef.current) clearInterval(addProxyPollRef.current);
+      addProxyPollRef.current = setInterval(async () => {
         try {
           const r = await fetch("/api/proxy-pools/auto-fetch", { cache: "no-store" });
           const d = await r.json().catch(() => null);
           if (d?.applyProgress) {
             setAddProxyProgress(d.applyProgress);
             if (!d.applyProgress.running) {
-              clearInterval(poll);
+              clearInterval(addProxyPollRef.current);
+              addProxyPollRef.current = null;
               setAddProxyBusy(false);
               await fetchConnections();
             }
           }
         } catch {
-          clearInterval(poll);
+          clearInterval(addProxyPollRef.current);
+          addProxyPollRef.current = null;
           setAddProxyBusy(false);
         }
       }, 1200);

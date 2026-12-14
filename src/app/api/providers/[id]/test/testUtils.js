@@ -8,7 +8,7 @@ import { ANTIGRAVITY_IDE_USER_AGENT } from "open-sse/providers/shared.js";
 import { GOOGLE_AI_PLAN_USER_AGENT } from "open-sse/providers/registry/google-ai-plan.js";
 import { probeBedrockCredentials } from "open-sse/executors/bedrock.js";
 import { resolveOllamaLocalHost, PROVIDERS } from "open-sse/config/providers.js";
-import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
+import { proxyAwareFetch, runWithProxyContext } from "open-sse/utils/proxyFetch.js";
 import { buildKiroIdentityHeaders } from "open-sse/shared/kiroIdentity.js";
 import { CODEX_CLI_VERSION } from "open-sse/config/appConstants.js";
 import { GROK_CLI_PAGER_USER_AGENT, GROK_CLI_VERSION } from "open-sse/config/grokCli.js";
@@ -1043,12 +1043,22 @@ export async function testSingleConnection(id) {
   }
 
   const start = Date.now();
-  let result;
+  const proxyCtx =
+    effectiveProxy.connectionProxyEnabled || effectiveProxy.vercelRelayUrl
+      ? {
+          connectionProxyEnabled: effectiveProxy.connectionProxyEnabled === true,
+          connectionProxyUrl: effectiveProxy.connectionProxyUrl || "",
+          connectionNoProxy: effectiveProxy.connectionNoProxy || "",
+          vercelRelayUrl: effectiveProxy.vercelRelayUrl || "",
+          strictProxy: effectiveProxy.strictProxy === true,
+        }
+      : null;
 
+  let result;
   if (connection.authType === "apikey" || connection.authType === "cookie") {
-    result = await testApiKeyConnection(connection, effectiveProxy);
+    result = await runWithProxyContext(proxyCtx, () => testApiKeyConnection(connection, effectiveProxy));
   } else {
-    result = await testOAuthConnection(connection, effectiveProxy);
+    result = await runWithProxyContext(proxyCtx, () => testOAuthConnection(connection, effectiveProxy));
   }
 
   const latencyMs = Date.now() - start;

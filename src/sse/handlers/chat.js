@@ -107,6 +107,10 @@ export async function handleChat(request, clientRawRequest = null) {
   const clientIp = keyAccess?.clientIp || extractRequestIp(request);
   if (apiKey) {
     if (!globalThis._lastKeyIpMap) globalThis._lastKeyIpMap = new Map();
+    if (globalThis._lastKeyIpMap.size >= 2000 && !globalThis._lastKeyIpMap.has(apiKey)) {
+      const oldestKey = globalThis._lastKeyIpMap.keys().next().value;
+      if (oldestKey !== undefined) globalThis._lastKeyIpMap.delete(oldestKey);
+    }
     globalThis._lastKeyIpMap.set(apiKey, {
       ip: clientIp,
       userAgent: request?.headers?.get?.("user-agent") || "",

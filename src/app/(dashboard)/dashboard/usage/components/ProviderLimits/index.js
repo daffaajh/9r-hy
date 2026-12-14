@@ -1106,6 +1106,122 @@ export default function ProviderLimits() {
         </div>
       </div>
 
+      {/* Total Quota Summary per Provider (totals only, no reset timers) */}
+      {(() => {
+        const providerMap = new Map();
+        const fmtNum = (n) => {
+          const val = Number(n) || 0;
+          if (Math.abs(val - Math.round(val)) < 0.005) return Math.round(val).toLocaleString();
+          return Number(val.toFixed(2)).toLocaleString(undefined, { maximumFractionDigits: 2 });
+        };
+
+        for (const conn of sortedConnections) {
+          const pid = conn.provider;
+          if (!pid) continue;
+          if (!providerMap.has(pid)) {
+            providerMap.set(pid, {
+              provider: pid,
+              totalAccounts: 0,
+              activeAccounts: 0,
+              accountsWithQuota: 0,
+              buckets: new Map(),
+            });
+          }
+          const entry = providerMap.get(pid);
+          entry.totalAccounts += 1;
+          if (conn.isActive !== false) entry.activeAccounts += 1;
+
+          const qList = quotaData[conn.id]?.quotas || [];
+          const visible = filterQuotasByVisibility(pid, qList, quotaVisibility);
+          let hasNumeric = false;
+          for (const q of visible) {
+            if (q?.unlimited) continue;
+            const total = Number(q?.total);
+            const used = Number(q?.used);
+            if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(used)) continue;
+            hasNumeric = true;
+            const bucketName = String(q.name || "quota").trim();
+            if (!entry.buckets.has(bucketName)) {
+              entry.buckets.set(bucketName, { name: bucketName, used: 0, total: 0, unit: q.unit || "" });
+            }
+            const b = entry.buckets.get(bucketName);
+            b.used += Math.max(0, used);
+            b.total += total;
+            if (!b.unit && q.unit) b.unit = q.unit;
+          }
+          if (hasNumeric) entry.accountsWithQuota += 1;
+        }
+
+        const summaries = [...providerMap.values()].filter((p) => p.buckets.size > 0);
+        if (summaries.length === 0) return null;
+
+        return (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {summaries.map((item) => {
+              const buckets = [...item.buckets.values()];
+              return (
+                <Card key={`total-quota-${item.provider}`} padding="none" className="min-w-0">
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-black/10 dark:border-white/10">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-6 h-6 shrink-0 rounded flex items-center justify-center overflow-hidden">
+                        <ProviderIcon
+                          src={`/providers/${item.provider}.png`}
+                          alt={item.provider}
+                          size={24}
+                          className="object-contain"
+                          fallbackText={item.provider.slice(0, 2).toUpperCase()}
+                        />
+                      </div>
+                      <span className="text-xs font-semibold text-text-primary truncate">
+                        Total {providerLabel(item.provider)}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-medium text-text-muted shrink-0 tabular-nums">
+                      {item.accountsWithQuota}/{item.totalAccounts} acc
+                    </span>
+                  </div>
+                  <div className="px-3 py-2.5 flex flex-col gap-2">
+                    {buckets.map((b) => {
+                      const remaining = Math.max(0, b.total - b.used);
+                      const pct = b.total > 0 ? Math.max(0, Math.min(100, Math.round((remaining / b.total) * 100))) : 0;
+                      const barColor = pct > 70 ? "bg-green-500" : pct >= 30 ? "bg-yellow-500" : "bg-red-500";
+                      const textColor = pct > 70
+                        ? "text-green-600 dark:text-green-400"
+                        : pct >= 30
+                          ? "text-yellow-600 dark:text-yellow-400"
+                          : "text-red-600 dark:text-red-400";
+                      return (
+                        <div key={b.name} className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-text-primary truncate">{b.name}</span>
+                            <div className="flex items-center gap-2 tabular-nums shrink-0">
+                              <span className="text-text-muted">
+                                {fmtNum(b.used)} / {fmtNum(b.total)}{b.unit ? ` ${b.unit}` : ""}
+                              </span>
+                              <span className={`font-semibold ${textColor}`}>{pct}%</span>
+                            </div>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-text-muted tabular-nums">
+                            <span>Remaining: {fmtNum(remaining)}{b.unit ? ` ${b.unit}` : ""}</span>
+                            <span>Used: {fmtNum(b.used)}{b.unit ? ` ${b.unit}` : ""}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* Provider cards: 2 columns, compact */}
       {expiringFirst && (
         <div className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
