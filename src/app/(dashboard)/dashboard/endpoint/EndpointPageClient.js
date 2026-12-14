@@ -40,6 +40,8 @@ export default function APIPageClient({ machineId }) {
   const [editLimits, setEditLimits] = useState(() => limitFormFromKey(null));
   const [editAccess, setEditAccess] = useState({ restricted: false, allow: [] });
   const [checkModelsModal, setCheckModelsModal] = useState(null);
+  const [keySearch, setKeySearch] = useState("");
+  const [keyFilter, setKeyFilter] = useState("all");
 
   const [requireApiKey, setRequireApiKey] = useState(false);
   const [requireLogin, setRequireLogin] = useState(true);
@@ -1131,8 +1133,63 @@ export default function APIPageClient({ machineId }) {
             </Button>
           </div>
         ) : (
-          <div className="flex flex-col">
-            {keys.map((key) => (
+          <div className="flex flex-col gap-3">
+            {/* Search & Filter Bar */}
+            <div className="flex flex-wrap items-center gap-2 pb-2">
+              <Input
+                placeholder="Search key name, note, or prefix..."
+                value={keySearch}
+                onChange={(e) => setKeySearch(e.target.value)}
+                className="flex-1 min-w-[200px]"
+                inputClassName="h-9 py-0 text-sm"
+              />
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { id: "all", label: `All (${keys.length})` },
+                  { id: "active", label: "Active" },
+                  { id: "paused", label: "Paused" },
+                  { id: "restricted", label: "Restricted" },
+                  { id: "alerts", label: "Spam / Limit" },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setKeyFilter(tab.id)}
+                    className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                      keyFilter === tab.id
+                        ? "bg-primary text-white"
+                        : "bg-black/5 text-text-muted hover:text-text-main dark:bg-white/10"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(() => {
+              const q = keySearch.trim().toLowerCase();
+              const visibleKeysList = keys.filter((k) => {
+                if (q) {
+                  const hay = `${k.name || ""} ${k.note || ""} ${k.key || ""}`.toLowerCase();
+                  if (!hay.includes(q)) return false;
+                }
+                if (keyFilter === "active") return k.isActive !== false;
+                if (keyFilter === "paused") return k.isActive === false;
+                if (keyFilter === "restricted") return !!k.access?.restricted;
+                if (keyFilter === "alerts") {
+                  return !!k.monitoring?.isSpam || !!k.limitStatus?.blocked || !!k.limitStatus?.expired || (k.monitoring?.blockedIpCount || 0) > 0;
+                }
+                return true;
+              });
+              if (visibleKeysList.length === 0) {
+                return (
+                  <p className="py-8 text-center text-sm text-text-muted">
+                    No API keys match the current search/filter.
+                  </p>
+                );
+              }
+              return visibleKeysList.map((key) => (
               <div
                 key={key.id}
                 className={`group grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 py-3.5 border-b border-black/[0.03] dark:border-white/[0.03] last:border-b-0 ${key.isActive === false ? "opacity-60" : ""}`}
@@ -1219,7 +1276,27 @@ export default function APIPageClient({ machineId }) {
                     <span>In: {(key.usageStats?.promptTokens || 0).toLocaleString()}</span>
                     <span>•</span>
                     <span>Out: {(key.usageStats?.completionTokens || 0).toLocaleString()}</span>
+                    {(key.monitoring?.ipCount || 0) > 0 && (
+                      <>
+                        <span>•</span>
+                        <span>
+                          IPs: {key.monitoring.ipCount}
+                          {key.monitoring.blockedIpCount > 0 ? ` (${key.monitoring.blockedIpCount} blocked)` : ""}
+                        </span>
+                      </>
+                    )}
+                    {(key.dailySpend?.cost || 0) > 0 && (
+                      <>
+                        <span>•</span>
+                        <span>Today: ${Number(key.dailySpend.cost).toFixed(2)}</span>
+                      </>
+                    )}
                   </span>
+                  {key.monitoring?.isSpam && (
+                    <span className="inline-flex items-center rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-500">
+                      SPAM ({key.monitoring.maxRpm}/m)
+                    </span>
+                  )}
                   <KeyLimitMeter status={key.limitStatus} />
                   <KeyAccessControls
                     inline
@@ -1236,7 +1313,8 @@ export default function APIPageClient({ machineId }) {
                   />
                 </div>
               </div>
-            ))}
+              ));
+            })()}
           </div>
         )}
       </Card>

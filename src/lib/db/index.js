@@ -32,7 +32,8 @@ export {
 // API keys
 export {
   getApiKeys, getApiKeyById, getApiKeyByKey, createApiKey, updateApiKey, deleteApiKey, validateApiKey,
-  getApiKeyPeriodUsage, getAllApiKeysUsageStats,
+  getApiKeyPeriodUsage, getAllApiKeysUsageStats, getAllApiKeysIpSummary, getAllApiKeysDailySpend,
+  getApiKeySpamSummary,
   isIpBlockedForKey, recordApiKeyIpActivity, recordApiKeyIpTokensByKey,
   getApiKeyIpActivities, setApiKeyIpBlocked, deleteApiKeyIpActivity,
 } from "./repos/apiKeysRepo.js";

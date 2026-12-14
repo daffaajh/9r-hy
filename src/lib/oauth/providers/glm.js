@@ -70,6 +70,10 @@ const glm = {
       headers: { Authorization: `Bearer ${pollToken}` },
     });
     if (!response.ok) {
+      // Transient upstream 429/5xx should keep polling rather than aborting login
+      if (response.status >= 500 || response.status === 429 || response.status === 408) {
+        return { ok: true, data: { error: "authorization_pending" } };
+      }
       return {
         ok: true,
         data: {
@@ -185,9 +189,12 @@ async function resolveCodingPlanApiKey(config, zaiAccessToken) {
   const listUrl =
     `${config.apiBaseUrl}/api/biz/v1/organization/${location.organizationId}` +
     `/projects/${location.projectId}/api_keys`;
-  const keys = (await fetchBusinessJson(listUrl, { headers: authHeaders }, "api keys")) || [];
+  const rawKeys = (await fetchBusinessJson(listUrl, { headers: authHeaders }, "api keys")) || [];
+  const keys = Array.isArray(rawKeys)
+    ? rawKeys
+    : (rawKeys?.list || rawKeys?.rows || rawKeys?.records || rawKeys?.items || []);
   let keyEntry = Array.isArray(keys)
-    ? keys.find((item) => item?.name === config.planApiKeyName)
+    ? keys.find((item) => item?.name === config.planApiKeyName) || keys[0] || null
     : null;
   if (!keyEntry) {
     keyEntry = await fetchBusinessJson(
@@ -201,9 +208,18 @@ async function resolveCodingPlanApiKey(config, zaiAccessToken) {
     );
   }
 
-  const apiKey = keyEntry?.apiKey?.trim();
+  const apiKey = (keyEntry?.apiKey || keyEntry?.api_key || keyEntry?.id || "").trim();
   if (!apiKey) {
     throw new Error("Z.ai api_keys response is missing apiKey");
+  }
+
+  // If the key is already returned as "id.secret" or includes secretKey inline, use it directly
+  if (apiKey.includes(".")) {
+    return { planApiKey: apiKey, businessToken };
+  }
+  const inlineSecret = (keyEntry?.secretKey || keyEntry?.secret_key || "").trim();
+  if (inlineSecret) {
+    return { planApiKey: `${apiKey}.${inlineSecret}`, businessToken };
   }
 
   const secret = await fetchBusinessJson(
@@ -211,7 +227,7 @@ async function resolveCodingPlanApiKey(config, zaiAccessToken) {
     { headers: authHeaders },
     "api key copy"
   );
-  const secretKey = secret?.secretKey?.trim();
+  const secretKey = (secret?.secretKey || secret?.secret_key || "").trim();
   if (!secretKey) {
     throw new Error("Z.ai api key copy response is missing secretKey");
   }
@@ -262,26 +278,39 @@ async function fetchBusinessJson(url, options, label) {
 function pickOrgAndProject(customerInfo) {
   const organizations = Array.isArray(customerInfo?.organizations)
     ? customerInfo.organizations
-    : [];
+    : (Array.isArray(customerInfo?.orgList) ? customerInfo.orgList : []);
+  const normOrgId = (o) => o?.organizationId || o?.orgId || o?.id;
+  const normProjId = (p) => p?.projectId || p?.id;
+
   const personalOrgs = organizations
     .map((organization) => ({
       organization,
       projects: (organization?.projects || []).filter(
-        (project) => String(project?.projectType ?? "").trim() !== "2"
+        (project) => String(project?.projectType ?? "").trim() !== "2" && Boolean(normProjId(project))
       ),
     }))
-    .filter(({ organization, projects }) =>
-      Boolean(organization?.organizationId && projects.length)
-    );
-  if (!personalOrgs.length) return null;
+    .filter(({ organization, projects }) => Boolean(normOrgId(organization) && projects.length));
+
+  const fallbackOrgs = personalOrgs.length
+    ? personalOrgs
+    : organizations
+        .map((organization) => ({
+          organization,
+          projects: (organization?.projects || []).filter((project) => Boolean(normProjId(project))),
+        }))
+        .filter(({ organization, projects }) => Boolean(normOrgId(organization) && projects.length));
+
+  if (!fallbackOrgs.length) return null;
 
   const org =
-    personalOrgs.find(({ organization }) => isDefaultName(organization.organizationName)) ||
-    personalOrgs[0];
+    fallbackOrgs.find(({ organization }) => isDefaultName(organization.organizationName || organization.name)) ||
+    fallbackOrgs[0];
   const project =
-    org.projects.find((item) => isDefaultName(item?.projectName)) || org.projects[0];
-  if (!org.organization?.organizationId || !project?.projectId) return null;
-  return { organizationId: org.organization.organizationId, projectId: project.projectId };
+    org.projects.find((item) => isDefaultName(item?.projectName || item?.name)) || org.projects[0];
+  const organizationId = normOrgId(org.organization);
+  const projectId = normProjId(project);
+  if (!organizationId || !projectId) return null;
+  return { organizationId, projectId };
 }
 
 function isDefaultName(name) {

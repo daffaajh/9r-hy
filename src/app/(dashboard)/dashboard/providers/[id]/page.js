@@ -78,6 +78,8 @@ export default function ProviderDetailPage() {
   const [testingModelIds, setTestingModelIds] = useState(() => new Set());
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
+  const [connFilter, setConnFilter] = useState("all");
+  const [connSearch, setConnSearch] = useState("");
   const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
   const [providerStrategy, setProviderStrategy] = useState(null);
@@ -1073,10 +1075,47 @@ export default function ProviderDetailPage() {
 
   const isSelected = (connectionId) => selectedConnectionIds.includes(connectionId);
 
+  const isConnInCooldown = (c) => {
+    const now = Date.now();
+    if (c.rateLimitedUntil && new Date(c.rateLimitedUntil).getTime() > now) return true;
+    const locks = c.providerSpecificData || {};
+    for (const [k, v] of Object.entries(locks)) {
+      if (k.startsWith("modelLock_") && v && new Date(v).getTime() > now) return true;
+    }
+    return false;
+  };
+  const isConnInError = (c) => {
+    if (oneByOneResults[c.id]?.state === "failed") return true;
+    return c.testStatus === "error" || c.testStatus === "unavailable" || !!c.lastError;
+  };
+  const connCounts = {
+    all: connections.length,
+    active: connections.filter((c) => c.isActive !== false && !isConnInError(c) && !isConnInCooldown(c)).length,
+    error: connections.filter((c) => isConnInError(c)).length,
+    cooldown: connections.filter((c) => isConnInCooldown(c)).length,
+    disabled: connections.filter((c) => c.isActive === false).length,
+  };
+  const filteredConnections = connections.filter((c) => {
+    const q = connSearch.trim().toLowerCase();
+    if (q) {
+      const hay = `${c.name || ""} ${c.email || ""} ${c.displayName || ""} ${c.lastError || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (connFilter === "active") return c.isActive !== false && !isConnInError(c) && !isConnInCooldown(c);
+    if (connFilter === "error") return isConnInError(c);
+    if (connFilter === "cooldown") return isConnInCooldown(c);
+    if (connFilter === "disabled") return c.isActive === false;
+    return true;
+  });
+
   const connectionsList = (
     <div className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
-      {connections
-        .map((conn, index) => (
+      {filteredConnections.length === 0 ? (
+        <p className="py-6 text-center text-xs text-text-muted">No connections match this filter.</p>
+      ) : filteredConnections
+        .map((conn) => {
+          const index = connections.findIndex((x) => x.id === conn.id);
+          return (
           <div key={conn.id} className="flex min-w-0 items-stretch">
             <div className="flex shrink-0 items-start pl-1 pt-3 sm:items-center sm:pl-2 sm:pt-0">
               <input
@@ -1131,7 +1170,8 @@ export default function ProviderDetailPage() {
               />
             </div>
           </div>
-        ))}
+          );
+        })}
     </div>
   );
 
@@ -1833,16 +1873,49 @@ export default function ProviderDetailPage() {
                 </div>
               )}
               {connections.length > 0 && (
-                <div className="mb-3 flex items-center gap-2 border-b border-black/[0.03] pb-2 dark:border-white/[0.03]">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-text-muted hover:text-primary">
-                    <input
-                      type="checkbox"
-                      checked={allSelected}
-                      onChange={toggleSelectAllConnections}
-                      className="h-3.5 w-3.5 rounded border-gray-300 text-primary focus:ring-primary"
-                    />
-                    Select All
-                  </label>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.03] pb-2 dark:border-white/[0.03]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex cursor-pointer items-center gap-1.5 text-xs text-text-muted hover:text-primary mr-1">
+                      <input
+                        type="checkbox"
+                        checked={allSelected}
+                        onChange={toggleSelectAllConnections}
+                        className="h-3.5 w-3.5 rounded border-gray-300 text-primary focus:ring-primary"
+                      />
+                      Select All
+                    </label>
+                    {[
+                      { id: "all", label: `All (${connCounts.all})` },
+                      { id: "active", label: `Healthy (${connCounts.active})` },
+                      { id: "error", label: `Error (${connCounts.error})` },
+                      { id: "cooldown", label: `Cooldown (${connCounts.cooldown})` },
+                      { id: "disabled", label: `Disabled (${connCounts.disabled})` },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setConnFilter(tab.id)}
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                          connFilter === tab.id
+                            ? tab.id === "error"
+                              ? "bg-red-500 text-white"
+                              : tab.id === "cooldown"
+                                ? "bg-amber-500 text-white"
+                                : "bg-primary text-white"
+                            : "bg-black/5 text-text-muted hover:text-text-main dark:bg-white/10"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Filter key / error..."
+                    value={connSearch}
+                    onChange={(e) => setConnSearch(e.target.value)}
+                    className="h-7 w-44 rounded-full px-3 text-xs text-text-main lg-inset focus:outline-none focus:border-brand-500/40"
+                  />
                 </div>
               )}
               {connectionsList}

@@ -1,6 +1,7 @@
 import {
   createProxyPool,
   deleteProxyPool,
+  getProviderConnectionById,
   getProviderConnections,
   getProxyPools,
   getSettings,
@@ -889,4 +890,182 @@ export function startAutoHttpProxyScheduler() {
 
   globalThis._autoHttpProxyTimer = setInterval(tick, HEALTH_CHECK_INTERVAL_MS);
   if (globalThis._autoHttpProxyTimer.unref) globalThis._autoHttpProxyTimer.unref();
+}
+
+/**
+ * Detect whether a failed upstream response/error was caused by a dead strict proxy
+ * (e.g. `[ProxyFetch] Proxy required but failed (strictProxy=true): fetch failed`).
+ */
+export function isStrictProxyFailure(status, error) {
+  const msg = String(error || "").toLowerCase();
+  if (!msg) return false;
+  if (msg.includes("[proxyfetch]")) return true;
+  if (msg.includes("strictproxy")) return true;
+  if (msg.includes("proxy required but failed")) return true;
+  if ((Number(status) === 502 || Number(status) === 504) && msg.includes("proxy")) return true;
+  return false;
+}
+
+// Serial mutex so concurrent 502s never race to claim the same unused proxy.
+let healProxyMutex = Promise.resolve();
+
+/**
+ * Continuous self-healing proxy replacement for a connection that hit a dead proxy (`502 ProxyFetch`):
+ * 1. Permanently deletes the dead proxy pool bound to this connection.
+ * 2. Iterates through Unused green proxies (fastest ping first) and live-tests each one:
+ *    - Dead candidates are permanently auto-deleted on the spot.
+ *    - The first live candidate is bound 1:1 to the connection (`strictProxy: true`, `usageState: "used"`).
+ * 3. If Unused stock runs out (or all unused candidates were dead), optionally auto-farms
+ *    fresh working HTTP proxies and binds the first working one automatically.
+ */
+export async function healDeadProxyForConnection(
+  connectionId,
+  { reason = "", autoFarmIfEmpty = true, skipLiveVerify = false } = {}
+) {
+  if (!connectionId || connectionId === "noauth") {
+    return { healed: false, replaced: false, reason: "invalid_connection" };
+  }
+
+  const prev = healProxyMutex;
+  let release;
+  healProxyMutex = new Promise((r) => { release = r; });
+
+  try {
+    await prev;
+
+    const conn = await getProviderConnectionById(connectionId);
+    if (!conn) return { healed: false, replaced: false, reason: "connection_not_found" };
+
+    const deadPoolId = conn?.providerSpecificData?.proxyPoolId || null;
+    if (!deadPoolId || deadPoolId === "__none__") {
+      return { healed: false, replaced: false, reason: "no_proxy_pool" };
+    }
+
+    // 1. Permanently delete dead proxy pool
+    await deleteProxyPool(deadPoolId).catch(() => {});
+    let deletedDeadCount = 1;
+
+    const bindReplacement = async (replacement, elapsedMsOverride = null, remainingUnused = 0) => {
+      const prevSpecific = { ...(conn.providerSpecificData || {}) };
+      await updateProviderConnection(connectionId, {
+        providerSpecificData: {
+          ...prevSpecific,
+          proxyPoolId: replacement.id,
+          strictProxy: true,
+        },
+      });
+      const elapsedMs = Number.isFinite(elapsedMsOverride)
+        ? elapsedMsOverride
+        : (Number.isFinite(replacement.elapsedMs) ? replacement.elapsedMs : null);
+      await updateProxyPool(replacement.id, {
+        usageState: "used",
+        boundConnectionId: connectionId,
+        boundConnectionLabel: connLabel(conn),
+        isActive: true,
+        testStatus: "active",
+        lastTestedAt: new Date().toISOString(),
+        lastError: null,
+        elapsedMs,
+        strictProxy: true,
+      }).catch(() => {});
+
+      console.log(
+        `[AutoHealProxy] ${connLabel(conn)}: deleted ${deletedDeadCount} dead proxy(ies) → bound live ${replacement.proxyUrl} (${elapsedMs ?? "?"}ms) | reason=${String(reason).slice(0, 80)}`
+      );
+      return {
+        healed: true,
+        replaced: true,
+        deadPoolId,
+        deletedDeadCount,
+        newPoolId: replacement.id,
+        newProxyUrl: replacement.proxyUrl,
+        remainingUnused,
+      };
+    };
+
+    // 2. Find & live-verify Unused green proxies until one actually works (auto-deleting dead ones)
+    const [allPools, allConns] = await Promise.all([
+      getProxyPools().catch(() => []),
+      getProviderConnections().catch(() => []),
+    ]);
+    const inUsePoolIds = new Set(
+      allConns
+        .filter((c) => c.id !== connectionId)
+        .map((c) => c?.providerSpecificData?.proxyPoolId)
+        .filter(Boolean)
+    );
+
+    const unusedCandidates = allPools
+      .filter(
+        (p) =>
+          p.id !== deadPoolId &&
+          p.proxyUrl &&
+          p.isActive !== false &&
+          p.testStatus === "active" &&
+          p.usageState !== "used" &&
+          !p.boundConnectionId &&
+          !inUsePoolIds.has(p.id)
+      )
+      .sort((a, b) => {
+        const ea = Number.isFinite(a.elapsedMs) ? a.elapsedMs : 999999;
+        const eb = Number.isFinite(b.elapsedMs) ? b.elapsedMs : 999999;
+        return ea - eb;
+      });
+
+    for (let i = 0; i < unusedCandidates.length; i++) {
+      const cand = unusedCandidates[i];
+      if (skipLiveVerify) {
+        return await bindReplacement(cand, cand.elapsedMs, Math.max(0, unusedCandidates.length - i - 1));
+      }
+      const probe = await testProxyUrl({
+        proxyUrl: cand.proxyUrl,
+        testUrl: FARM_TEST_URL,
+        method: FARM_TEST_METHOD,
+        timeoutMs: 4500,
+      }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+
+      if (probe?.ok) {
+        return await bindReplacement(cand, probe.elapsedMs, Math.max(0, unusedCandidates.length - i - 1));
+      }
+      // Candidate is dead -> permanently delete it and keep trying next
+      await deleteProxyPool(cand.id).catch(() => {});
+      deletedDeadCount += 1;
+    }
+
+    // 3. Unused stock exhausted -> auto-farm fresh live proxies if enabled
+    if (autoFarmIfEmpty) {
+      try {
+        const farmed = await farmProxies({ targetCount: 4, maxTest: 120, concurrency: 20 });
+        const freshPools = Array.isArray(farmed?.created) ? farmed.created : [];
+        if (freshPools.length > 0) {
+          return await bindReplacement(freshPools[0], freshPools[0].elapsedMs, Math.max(0, freshPools.length - 1));
+        }
+      } catch (err) {
+        console.warn("[AutoHealProxy] Auto-farm fallback failed:", err?.message || err);
+      }
+    }
+
+    // Still no working proxy found: detach dead poolId while preserving strictProxy so direct IP is never leaked
+    const prevSpecific = { ...(conn.providerSpecificData || {}) };
+    delete prevSpecific.proxyPoolId;
+    await updateProviderConnection(connectionId, {
+      providerSpecificData: {
+        ...prevSpecific,
+        strictProxy: prevSpecific.strictProxy === true,
+      },
+    });
+    console.warn(
+      `[AutoHealProxy] ${connLabel(conn)}: deleted ${deletedDeadCount} dead proxy(ies), no working proxy available`
+    );
+    return {
+      healed: true,
+      replaced: false,
+      deadPoolId,
+      deletedDeadCount,
+      remainingUnused: 0,
+      reason: "no_unused_proxy",
+    };
+  } finally {
+    release();
+  }
 }

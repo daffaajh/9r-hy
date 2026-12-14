@@ -30,6 +30,7 @@ import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { recordApiKeyIpActivity } from "@/lib/db/repos/apiKeysRepo.js";
 import { extractRequestIp } from "@/lib/auth/securityCode.js";
+import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -314,6 +315,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   let round = 1;
   let excludeConnectionIds = new Set();
+  const proxyHealRetriesByConn = new Map();
   let triedAnyInRound = false;
   let lastError = null;
   let lastStatus = null;
@@ -469,6 +471,26 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     if (excludeConnectionIds.has(credentials.connectionId)) {
       return result.response || lastResponse || errorResponse(result.status || HTTP_STATUS.SERVICE_UNAVAILABLE, result.error || "All accounts failed", lastHeaders);
+    }
+
+    // Self-healing proxy: if this attempt failed due to a dead strict proxy (502 ProxyFetch),
+    // permanently delete the dead proxy, live-verify & swap in a working proxy (or auto-farm),
+    // and immediately retry this same connection (up to 2 proxy swaps per connection) before moving on.
+    if (isStrictProxyFailure(result.status, result.error)) {
+      const healed = await healDeadProxyForConnection(credentials.connectionId, { reason: result.error }).catch(() => null);
+      if (healed?.replaced) {
+        const healCount = (proxyHealRetriesByConn.get(credentials.connectionId) || 0) + 1;
+        proxyHealRetriesByConn.set(credentials.connectionId, healCount);
+        log.info("FALLBACK", `🔄 [AUTO-HEAL #${healCount}] ACC:${credentials.connectionName} dead proxy deleted → swapped to ${healed.newProxyUrl}`);
+        if (healCount <= 2) {
+          lastError = result.error || lastError;
+          lastStatus = result.status || lastStatus;
+          if (result.response) lastResponse = result.response;
+          continue;
+        }
+      } else if (healed?.healed) {
+        log.warn("FALLBACK", `⚠️ [AUTO-HEAL] ACC:${credentials.connectionName} dead proxy deleted (no working proxy left)`);
+      }
     }
 
     // Record cooldown/error metadata on this connection (best effort),

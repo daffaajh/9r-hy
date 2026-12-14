@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
-import { getApiKeyPeriodUsage, getAllApiKeysUsageStats, getApiKeyIpActivities } from "@/lib/db/index.js";
+import {
+  getApiKeyPeriodUsage,
+  getAllApiKeysUsageStats,
+  getApiKeyIpActivities,
+  getApiKeySpamSummary,
+} from "@/lib/db/index.js";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { validateKeyLimitInput, keyLimitStatus } from "@/shared/utils/keyLimits.js";
 import { API_KEY_NAME_MAX_LENGTH, API_KEY_NOTE_MAX_LENGTH } from "@/shared/constants/apiKeys.js";
@@ -20,9 +25,14 @@ export async function GET(request, { params }) {
       getApiKeyIpActivities(id).catch(() => []),
       key.limit ? getApiKeyPeriodUsage(key.key, key.limit.reset).catch(() => null) : Promise.resolve(null),
     ]);
+    const spam = getApiKeySpamSummary(id);
     key.usageStats = usageByKey.get(key.key) || { requests: 0, promptTokens: 0, completionTokens: 0 };
     key.limitStatus = keyLimitStatus(key, periodUsage);
-    key.ipActivities = ipActivities;
+    key.spamSummary = { isSpam: spam.isSpam, maxRpm: spam.maxRpm, threshold: spam.threshold };
+    key.ipActivities = ipActivities.map((row) => {
+      const rpm = spam.ipRpmMap[row.ip] || 0;
+      return { ...row, rpm, isSpam: rpm >= spam.threshold };
+    });
     return NextResponse.json({ key });
   } catch (error) {
     console.log("Error fetching key:", error);

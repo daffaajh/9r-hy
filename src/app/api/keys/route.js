@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { getApiKeys, createApiKey } from "@/lib/localDb";
-import { getApiKeyPeriodUsage, getAllApiKeysUsageStats } from "@/lib/db/index.js";
+import {
+  getApiKeyPeriodUsage,
+  getAllApiKeysUsageStats,
+  getAllApiKeysIpSummary,
+  getAllApiKeysDailySpend,
+  getApiKeySpamSummary,
+} from "@/lib/db/index.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { keyLimitStatus, validateKeyLimitInput } from "@/shared/utils/keyLimits.js";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
@@ -10,16 +16,33 @@ export const dynamic = "force-dynamic";
 // GET /api/keys - List API keys
 export async function GET() {
   try {
-    const [keys, usageByKey] = await Promise.all([
+    const [keys, usageByKey, ipSummaryByKey, dailyByKey] = await Promise.all([
       getApiKeys(),
       getAllApiKeysUsageStats().catch(() => new Map()),
+      getAllApiKeysIpSummary().catch(() => new Map()),
+      getAllApiKeysDailySpend().catch(() => new Map()),
     ]);
-    // Current-period usage for the dashboard meter; only keys with a limit/expiry.
+    // Current-period usage for the dashboard meter; reuse batch daily query when reset === "daily".
     for (const k of keys) {
-      const usage = k.limit ? await getApiKeyPeriodUsage(k.key, k.limit.reset) : null;
+      const daily = dailyByKey.get(k.key) || { requests: 0, cost: 0, tokens: 0 };
+      let usage = null;
+      if (k.limit) {
+        usage = k.limit.reset === "daily"
+          ? daily
+          : await getApiKeyPeriodUsage(k.key, k.limit.reset);
+      }
       k.limitStatus = keyLimitStatus(k, usage);
       const stats = usageByKey.get(k.key);
       k.usageStats = stats || { requests: 0, promptTokens: 0, completionTokens: 0 };
+      k.dailySpend = daily;
+      const ipSum = ipSummaryByKey.get(k.id) || { ipCount: 0, blockedIpCount: 0 };
+      const spam = getApiKeySpamSummary(k.id);
+      k.monitoring = {
+        ipCount: ipSum.ipCount,
+        blockedIpCount: ipSum.blockedIpCount,
+        isSpam: spam.isSpam,
+        maxRpm: spam.maxRpm,
+      };
     }
     return NextResponse.json({ keys });
   } catch (error) {

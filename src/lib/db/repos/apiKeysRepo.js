@@ -144,6 +144,101 @@ export async function getAllApiKeysUsageStats() {
   return map;
 }
 
+const SPAM_WINDOW_MS = 60 * 1000;
+const SPAM_RPM_THRESHOLD = 25;
+
+if (!globalThis._apiKeyIpRateWindow) {
+  globalThis._apiKeyIpRateWindow = new Map(); // `${apiKeyId}|${ip}` -> number[] timestamps
+}
+
+function trackIpRate(apiKeyId, ip, count = 1) {
+  if (!apiKeyId || !ip || count <= 0) return;
+  const key = `${apiKeyId}|${ip}`;
+  const now = Date.now();
+  const cutoff = now - SPAM_WINDOW_MS;
+  const arr = (globalThis._apiKeyIpRateWindow.get(key) || []).filter((ts) => ts >= cutoff);
+  for (let i = 0; i < Math.min(count, 10); i++) arr.push(now);
+  globalThis._apiKeyIpRateWindow.set(key, arr);
+}
+
+/** Get live 60s RPM & spam status for an API key (and per IP). */
+export function getApiKeySpamSummary(apiKeyId) {
+  const now = Date.now();
+  const cutoff = now - SPAM_WINDOW_MS;
+  const prefix = `${apiKeyId}|`;
+  const ipRpmMap = {};
+  const spamIps = [];
+  let maxRpm = 0;
+
+  for (const [k, timestamps] of globalThis._apiKeyIpRateWindow.entries()) {
+    if (!k.startsWith(prefix)) continue;
+    const active = timestamps.filter((ts) => ts >= cutoff);
+    if (active.length === 0) {
+      globalThis._apiKeyIpRateWindow.delete(k);
+      continue;
+    }
+    globalThis._apiKeyIpRateWindow.set(k, active);
+    const ip = k.slice(prefix.length);
+    const rpm = active.length;
+    ipRpmMap[ip] = rpm;
+    if (rpm > maxRpm) maxRpm = rpm;
+    if (rpm >= SPAM_RPM_THRESHOLD) spamIps.push(ip);
+  }
+
+  return {
+    ipRpmMap,
+    maxRpm,
+    spamIps,
+    isSpam: spamIps.length > 0,
+    threshold: SPAM_RPM_THRESHOLD,
+  };
+}
+
+/** Batch summary of recorded & blocked IP counts per apiKeyId (fast single query). */
+export async function getAllApiKeysIpSummary() {
+  const db = await getAdapter();
+  const rows = db.all(
+    `SELECT apiKeyId,
+            COUNT(*) AS ipCount,
+            SUM(CASE WHEN isBlocked = 1 THEN 1 ELSE 0 END) AS blockedCount
+     FROM apiKeyIpActivity
+     GROUP BY apiKeyId`
+  );
+  const map = new Map();
+  for (const r of rows) {
+    map.set(r.apiKeyId, {
+      ipCount: Number(r.ipCount) || 0,
+      blockedIpCount: Number(r.blockedCount) || 0,
+    });
+  }
+  return map;
+}
+
+/** Batch daily spend (cost & tokens & requests today) grouped by API key. */
+export async function getAllApiKeysDailySpend(now = new Date()) {
+  const db = await getAdapter();
+  const { start } = limitPeriodBounds("daily", now);
+  const rows = db.all(
+    `SELECT apiKey,
+            COUNT(*) AS requests,
+            COALESCE(SUM(cost), 0) AS cost,
+            COALESCE(SUM(promptTokens + completionTokens), 0) AS tokens
+     FROM usageHistory
+     WHERE apiKey IS NOT NULL AND apiKey != '' AND timestamp >= ?
+     GROUP BY apiKey`,
+    [start.toISOString()]
+  );
+  const map = new Map();
+  for (const r of rows) {
+    map.set(r.apiKey, {
+      requests: Number(r.requests) || 0,
+      cost: Number(r.cost) || 0,
+      tokens: Number(r.tokens) || 0,
+    });
+  }
+  return map;
+}
+
 /** Check whether a specific IP is blocked for the given API key ID. */
 export async function isIpBlockedForKey(apiKeyId, ip) {
   if (!apiKeyId || !ip) return false;
@@ -168,6 +263,7 @@ export async function recordApiKeyIpActivity({
   if (!apiKeyId || !ip) return;
   const cleanIp = String(ip).trim();
   if (!cleanIp) return;
+  if (requestsDelta > 0) trackIpRate(apiKeyId, cleanIp, Number(requestsDelta) || 1);
   const db = await getAdapter();
   const now = new Date().toISOString();
   const ua = userAgent ? String(userAgent).slice(0, 300) : null;

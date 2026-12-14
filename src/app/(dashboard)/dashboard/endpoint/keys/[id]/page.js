@@ -454,6 +454,7 @@ export default function ApiKeySettingsPage() {
                   <tr className="border-b border-black/10 text-text-muted dark:border-white/10">
                     <th className="py-2 pr-3 font-medium">IP Address</th>
                     <th className="py-2 px-3 font-medium text-right">Requests</th>
+                    <th className="py-2 px-3 font-medium text-right">RPM</th>
                     <th className="py-2 px-3 font-medium text-right">Tokens In</th>
                     <th className="py-2 px-3 font-medium text-right">Tokens Out</th>
                     <th className="py-2 px-3 font-medium">Last Model / Device</th>
@@ -470,6 +471,15 @@ export default function ApiKeySettingsPage() {
                       </td>
                       <td className="py-2.5 px-3 text-right tabular-nums">
                         {row.requests.toLocaleString()}
+                      </td>
+                      <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                        {row.isSpam ? (
+                          <span className="inline-flex items-center rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-500">
+                            SPAM {row.rpm}/m
+                          </span>
+                        ) : (
+                          <span className="text-text-muted">{row.rpm || 0}/m</span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right tabular-nums">
                         {row.promptTokens.toLocaleString()}

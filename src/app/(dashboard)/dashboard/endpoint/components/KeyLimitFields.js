@@ -108,32 +108,49 @@ export default function KeyLimitFields({ value, onChange, idPrefix }) {
       </div>
 
       {hasLimit && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Input
-            id={`${idPrefix}-limit-amount`}
-            label={
-              value.mode === "usd"
-                ? "Amount (USD)"
-                : value.mode === "requests"
-                  ? "Amount (requests)"
-                  : "Amount (tokens)"
-            }
-            type="number"
-            inputMode={value.mode === "usd" ? "decimal" : "numeric"}
-            min="0"
-            step={value.mode === "usd" ? "0.01" : value.mode === "requests" ? "10" : "1000"}
-            icon={value.mode === "usd" ? "attach_money" : value.mode === "requests" ? "bolt" : "data_usage"}
-            placeholder={value.mode === "usd" ? "10.00" : value.mode === "requests" ? "1000" : "1000000"}
-            value={value.amount}
-            onChange={(e) => set({ amount: e.target.value })}
-          />
-          <Select
-            id={`${idPrefix}-limit-reset`}
-            label="Resets"
-            options={RESET_OPTIONS}
-            value={value.reset}
-            onChange={(e) => set({ reset: e.target.value })}
-          />
+        <div className="flex flex-col gap-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Input
+              id={`${idPrefix}-limit-amount`}
+              label={
+                value.mode === "usd"
+                  ? "Amount (USD)"
+                  : value.mode === "requests"
+                    ? "Amount (requests)"
+                    : "Amount (tokens)"
+              }
+              type="number"
+              inputMode={value.mode === "usd" ? "decimal" : "numeric"}
+              min="0"
+              step={value.mode === "usd" ? "0.01" : value.mode === "requests" ? "10" : "1000"}
+              icon={value.mode === "usd" ? "attach_money" : value.mode === "requests" ? "bolt" : "data_usage"}
+              placeholder={value.mode === "usd" ? "10.00" : value.mode === "requests" ? "1000" : "1000000"}
+              value={value.amount}
+              onChange={(e) => set({ amount: e.target.value })}
+            />
+            <Select
+              id={`${idPrefix}-limit-reset`}
+              label="Resets"
+              options={RESET_OPTIONS}
+              value={value.reset}
+              onChange={(e) => set({ reset: e.target.value })}
+            />
+          </div>
+          {value.mode === "usd" && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-text-muted">Quick Daily Cap:</span>
+              {[1, 5, 10, 25].map((usd) => (
+                <button
+                  key={usd}
+                  type="button"
+                  onClick={() => set({ amount: String(usd), reset: "daily" })}
+                  className="rounded-lg border border-black/10 px-2 py-0.5 text-[11px] font-medium text-text-muted hover:border-primary/50 hover:text-primary dark:border-white/10"
+                >
+                  ${usd}/day
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
