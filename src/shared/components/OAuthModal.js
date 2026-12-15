@@ -55,6 +55,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   // gated on this — parent re-renders can never spam it, and a close stops
   // the owned proxy exactly once.
   const flowRef = useRef({ proxyStarted: false, proxyProvider: null, stopSent: false });
+  const activeOAuthProxyRef = useRef({ provider: null, deviceCode: null, poolId: null, bound: false });
   // Parent callbacks are stored in refs so effect/callback identities stay
   // stable across parent re-renders (the page passes fresh inline closures).
   // Synced by the ref-sync effect below (placed after all callbacks are
@@ -176,6 +177,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
 
         if (data.success) {
           pollingAbortRef.current = true; // Stop polling immediately
+          activeOAuthProxyRef.current.bound = true;
           setStep("success");
           setPolling(false);
           onSuccessRef.current?.();
@@ -210,6 +212,21 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       flow.stopSent = true;
       fetch(`/api/oauth/${flow.proxyProvider}/stop-proxy`).catch(() => {});
     }
+  }, []);
+
+  // Release any reserved unused auto-proxy back to the Unused pool immediately
+  // if the user cancels/closes OAuth before completing login.
+  const releaseUnboundOAuthProxy = useCallback(() => {
+    const active = activeOAuthProxyRef.current;
+    if (!active?.poolId || active.bound || !active.provider) return;
+    const { provider: p, deviceCode, poolId } = active;
+    activeOAuthProxyRef.current = { provider: null, deviceCode: null, poolId: null, bound: false };
+    fetch(`/api/oauth/${p}/release-proxy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceCode, proxyPoolId: poolId }),
+      keepalive: true,
+    }).catch(() => {});
   }, []);
 
   // Trae/Windsurf/Zed proxy OAuth flow: dynamic-port local callback → auto exchange.
@@ -326,6 +343,14 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         if (!res.ok) throw new Error(data.error);
 
         setDeviceData(data);
+        if (data.oauthProxy?.poolId) {
+          activeOAuthProxyRef.current = {
+            provider,
+            deviceCode: data.device_code || data.user_code || null,
+            poolId: data.oauthProxy.poolId,
+            bound: false,
+          };
+        }
 
         // Auto-open verification URL in new tab
         const verifyUrl = data.verification_uri_complete || data.verification_uri;
@@ -513,6 +538,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     setIdeStatus(null);
     pollingAbortRef.current = false;
     flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
+    activeOAuthProxyRef.current = { provider: null, deviceCode: null, poolId: null, bound: false };
     // Best-effort IDE detection for paste-token providers (Trae/Windsurf)
     if (PASTE_TOKEN_PROVIDERS[provider]) {
       fetch(`/api/oauth/${provider}/ide-status`)
@@ -532,8 +558,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     pollingAbortRef.current = true;
     openedRef.current = false;
     stopOwnedProxy();
+    releaseUnboundOAuthProxy();
     flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
-  }, [isOpen, provider, stopOwnedProxy]);
+  }, [isOpen, provider, stopOwnedProxy, releaseUnboundOAuthProxy]);
 
   // Server-side proxy mode (codex/xai fixed-port + trae/windsurf dynamic-port):
   // poll status until the proxy auto-exchanges and saves the connection.
@@ -760,8 +787,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   // Escape/backdrop-close — all funnel through here or the close effect).
   const handleClose = useCallback(() => {
     stopOwnedProxy();
+    releaseUnboundOAuthProxy();
     onCloseRef.current();
-  }, [stopOwnedProxy]);
+  }, [stopOwnedProxy, releaseUnboundOAuthProxy]);
 
   if (!provider || !providerInfo) return null;
   const isXaiProvider = provider === "xai";
@@ -964,10 +992,16 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
                 </div>
               )}
               {deviceData.oauthProxy?.proxyUrl && (
-                <div className="mt-3 flex items-center justify-center gap-1.5 text-xs text-emerald-400">
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-xs text-emerald-400">
                   <span className="material-symbols-outlined text-[15px]">vpn_lock</span>
                   <span>
-                    Auto Proxy: <code className="font-mono">{deviceData.oauthProxy.proxyUrl}</code> (bound 1:1 on connect)
+                    Auto Proxy: <code className="font-mono">{deviceData.oauthProxy.proxyUrl}</code>
+                    {(deviceData.oauthProxy.countryCode || deviceData.oauthProxy.country) && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                        {[deviceData.oauthProxy.countryCode, deviceData.oauthProxy.country].filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                    <span className="ml-1.5 text-emerald-400/80">(bound 1:1 on connect)</span>
                   </span>
                 </div>
               )}
@@ -994,6 +1028,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
             {deviceData?.oauthProxy?.proxyUrl && (
               <p className="text-xs text-emerald-400 mb-4 font-mono">
                 Proxy bound 1:1: {deviceData.oauthProxy.proxyUrl}
+                {(deviceData.oauthProxy.countryCode || deviceData.oauthProxy.country)
+                  ? ` [${[deviceData.oauthProxy.countryCode, deviceData.oauthProxy.country].filter(Boolean).join(" · ")}]`
+                  : ""}
               </p>
             )}
             <Button onClick={handleClose} fullWidth>

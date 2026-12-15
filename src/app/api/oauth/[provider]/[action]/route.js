@@ -385,6 +385,9 @@ export async function GET(request, { params }) {
               poolId: oauthProxy.poolId,
               proxyUrl: oauthProxy.proxyUrl,
               elapsedMs: oauthProxy.elapsedMs,
+              countryCode: oauthProxy.countryCode || null,
+              country: oauthProxy.country || null,
+              city: oauthProxy.city || null,
               reusedExisting: oauthProxy.reusedExisting,
             }
           : null,
@@ -734,6 +737,13 @@ export async function POST(request, { params }) {
         // fatal: unrecoverable (e.g. post-exchange failure) — client must stop polling and show it
         ...(result.fatal ? { fatal: true } : {}),
       });
+    }
+
+    if (action === "release-proxy") {
+      const { deviceCode, proxyPoolId } = body || {};
+      const flowKey = deviceCode ? `device:${provider}:${deviceCode}` : null;
+      releaseOAuthFlowProxy(flowKey, proxyPoolId || null);
+      return NextResponse.json({ success: true, released: true });
     }
 
     if (action === "manual-code") {

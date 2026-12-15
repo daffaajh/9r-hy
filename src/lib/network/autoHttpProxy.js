@@ -1321,12 +1321,95 @@ function getOAuthFlowProxyMap() {
   return globalThis._oauthFlowProxyMap;
 }
 
-function buildOAuthProxySelection(pool, elapsedMs = null, reusedExisting = false) {
+const PROXY_GEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function getProxyGeoCache() {
+  if (!globalThis._proxyGeoCache) {
+    globalThis._proxyGeoCache = new Map();
+  }
+  return globalThis._proxyGeoCache;
+}
+
+function extractProxyHost(proxyUrl) {
+  if (!proxyUrl || typeof proxyUrl !== "string") return null;
+  try {
+    const normalized = /^https?:\/\/|^socks/i.test(proxyUrl) ? proxyUrl : `http://${proxyUrl}`;
+    const u = new URL(normalized);
+    return u.hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detect country/city of a proxy IP (cached 24h in memory).
+ * Uses direct fetch (not through proxy) with a short 2.5s timeout so it never stalls OAuth.
+ */
+export async function detectProxyCountry(proxyUrl) {
+  const host = extractProxyHost(proxyUrl);
+  if (!host || host === "localhost" || host === "127.0.0.1") return null;
+
+  const cache = getProxyGeoCache();
+  const cached = cache.get(host);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.geo;
+  }
+
+  let geo = null;
+  try {
+    const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(host)}?fields=status,country,countryCode,city`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.status === "success" && (data.countryCode || data.country)) {
+        geo = {
+          countryCode: data.countryCode || null,
+          country: data.country || null,
+          city: data.city || null,
+        };
+      }
+    }
+  } catch {
+    // Try fallback below
+  }
+
+  if (!geo) {
+    try {
+      const res = await fetch(`https://ipwho.is/${encodeURIComponent(host)}`, {
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success !== false && (data.country_code || data.country)) {
+          geo = {
+            countryCode: data.country_code || null,
+            country: data.country || null,
+            city: data.city || null,
+          };
+        }
+      }
+    } catch {
+      // Ignore geo failure gracefully
+    }
+  }
+
+  cache.set(host, { geo, expiresAt: Date.now() + (geo ? PROXY_GEO_CACHE_TTL_MS : 5 * 60 * 1000) });
+  return geo;
+}
+
+function buildOAuthProxySelection(pool, elapsedMs = null, reusedExisting = false, geo = null) {
   if (!pool?.id || !pool?.proxyUrl) return null;
+  const countryCode = geo?.countryCode || pool.countryCode || null;
+  const country = geo?.country || pool.country || null;
+  const city = geo?.city || pool.city || null;
   return {
     poolId: pool.id,
     proxyUrl: pool.proxyUrl,
     elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : (Number.isFinite(pool.elapsedMs) ? pool.elapsedMs : null),
+    countryCode,
+    country,
+    city,
     reusedExisting,
     proxyOptions: {
       enabled: true,
@@ -1337,11 +1420,27 @@ function buildOAuthProxySelection(pool, elapsedMs = null, reusedExisting = false
   };
 }
 
+async function enrichProxyWithGeo(pool) {
+  if (!pool?.proxyUrl) return null;
+  if (pool.countryCode && pool.country) {
+    return { countryCode: pool.countryCode, country: pool.country, city: pool.city || null };
+  }
+  const geo = await detectProxyCountry(pool.proxyUrl);
+  if (geo && pool.id) {
+    updateProxyPool(pool.id, {
+      countryCode: geo.countryCode,
+      country: geo.country,
+      ...(geo.city ? { city: geo.city } : {}),
+    }).catch(() => {});
+  }
+  return geo;
+}
+
 /**
  * Automatically pick a live, unused green proxy for an OAuth login flow.
  * - If reconnecting an existing connection that already has a bound proxy, reuses that exact proxy.
  * - Otherwise picks the fastest unused green proxy, live-verifies it (auto-deleting dead candidates),
- *   and temporarily reserves it so concurrent logins never share the same proxy.
+ *   detects its country, and temporarily reserves it so concurrent logins never share the same proxy.
  * - Returns null if no unused proxy is available (caller falls back gracefully to direct).
  */
 export async function pickLiveUnusedProxyForOAuth({
@@ -1362,7 +1461,8 @@ export async function pickLiveUnusedProxyForOAuth({
     if (existingPoolId && !excluded.has(existingPoolId)) {
       const existingPool = allPools.find((p) => p.id === existingPoolId && p.proxyUrl && p.isActive !== false);
       if (existingPool) {
-        return buildOAuthProxySelection(existingPool, existingPool.elapsedMs, true);
+        const geo = await enrichProxyWithGeo(existingPool);
+        return buildOAuthProxySelection(existingPool, existingPool.elapsedMs, true, geo);
       }
     }
   }
@@ -1400,7 +1500,8 @@ export async function pickLiveUnusedProxyForOAuth({
 
     if (skipLiveVerify) {
       reservations.set(cand.id, { expiresAt: Date.now() + OAUTH_PROXY_RESERVATION_TTL_MS });
-      return buildOAuthProxySelection(cand, cand.elapsedMs, false);
+      const geo = await enrichProxyWithGeo(cand);
+      return buildOAuthProxySelection(cand, cand.elapsedMs, false, geo);
     }
 
     const probe = await testProxyUrl({
@@ -1412,7 +1513,8 @@ export async function pickLiveUnusedProxyForOAuth({
 
     if (probe?.ok) {
       reservations.set(cand.id, { expiresAt: Date.now() + OAUTH_PROXY_RESERVATION_TTL_MS });
-      return buildOAuthProxySelection(cand, probe.elapsedMs, false);
+      const geo = await enrichProxyWithGeo(cand);
+      return buildOAuthProxySelection(cand, probe.elapsedMs, false, geo);
     }
 
     // Dead unused proxy -> delete permanently and try next candidate
@@ -1429,6 +1531,9 @@ export function registerOAuthFlowProxy(flowKey, selection) {
     poolId: selection.poolId,
     proxyUrl: selection.proxyUrl,
     elapsedMs: selection.elapsedMs ?? null,
+    countryCode: selection.countryCode || null,
+    country: selection.country || null,
+    city: selection.city || null,
     reusedExisting: !!selection.reusedExisting,
     expiresAt,
   });
@@ -1444,6 +1549,12 @@ export function releaseOAuthFlowProxy(flowKey, poolId = null) {
   const targetPoolId = poolId || entry?.poolId || null;
   if (targetPoolId) {
     getOAuthProxyReservations().delete(targetPoolId);
+    // Also purge any flow entries pointing to this poolId
+    for (const [k, v] of flowMap.entries()) {
+      if (v?.poolId === targetPoolId) {
+        flowMap.delete(k);
+      }
+    }
   }
 }
 
@@ -1456,7 +1567,8 @@ export async function resolveOAuthFlowProxy(flowKey, fallbackPoolId = null) {
     return buildOAuthProxySelection(
       { id: entry.poolId, proxyUrl: entry.proxyUrl, elapsedMs: entry.elapsedMs },
       entry.elapsedMs,
-      !!entry.reusedExisting
+      !!entry.reusedExisting,
+      { countryCode: entry.countryCode, country: entry.country, city: entry.city }
     );
   }
 
