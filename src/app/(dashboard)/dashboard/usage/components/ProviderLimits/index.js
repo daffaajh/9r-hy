@@ -239,14 +239,15 @@ export default function ProviderLimits() {
   }, [quotaData]);
 
   // Fetch ALL eligible connections across all pages for the Total Quota summary cards,
-  // and lazily load quota for off-page connections in the background (without changing pagination).
+  // and gently load quota for off-page connections sequentially (concurrency 1 + 400ms pacing)
+  // so it never floods the server or lags the UI.
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    const timer = setTimeout(async () => {
       try {
         const params = new URLSearchParams({
           page: "1",
-          pageSize: "500",
+          pageSize: "200",
           accountStatus: accountFilter,
           sort: "priority",
         });
@@ -258,33 +259,34 @@ export default function ProviderLimits() {
         if (cancelled) return;
         setAllSummaryConnections(allList);
 
-        // Fetch quota only for connections not already loaded in current page's quotaData
-        const missing = allList.filter((c) => !quotaDataRef.current[c.id]);
-        if (missing.length === 0) return;
+        // Only fetch connections that are NOT on the current page (current page is already fetched by QuotaTracker)
+        const currentPageIds = new Set(connections.map((c) => c.id));
+        const offPage = allList.filter((c) => !currentPageIds.has(c.id) && !quotaDataRef.current[c.id]);
+        if (offPage.length === 0) return;
 
-        let cursor = 0;
-        const worker = async () => {
-          while (cursor < missing.length && !cancelled) {
-            const conn = missing[cursor++];
-            if (!conn || quotaDataRef.current[conn.id]) continue;
-            try {
-              const r = await fetch(`/api/usage/${conn.id}`, { cache: "no-store" });
-              if (!r.ok || cancelled) continue;
+        for (const conn of offPage) {
+          if (cancelled) break;
+          if (quotaDataRef.current[conn.id]) continue;
+          try {
+            const r = await fetch(`/api/usage/${conn.id}`, { cache: "no-store" });
+            if (r.ok && !cancelled) {
               const raw = await r.json();
               const parsed = parseQuotaData(conn.provider, raw);
               if (!cancelled && parsed) {
                 setAllSummaryQuotas((prev) => ({ ...prev, [conn.id]: parsed }));
               }
-            } catch {}
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(4, missing.length) }, worker));
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 400));
+        }
       } catch {}
-    })();
+    }, 1500);
+
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [accountFilter, providerFilter, connections.length]);
+  }, [accountFilter, providerFilter, connections]);
 
   const fetchConnections = useCallback(
     async (targetPage = page) => {

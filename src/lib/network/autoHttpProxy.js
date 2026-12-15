@@ -1090,8 +1090,8 @@ export function startAutoHttpProxyScheduler() {
     }
   };
 
-  // Run initial check shortly after boot so restarts don't wait 30m for failover/rotation
-  const bootTimer = setTimeout(tick, 15 * 1000);
+  // Stagger initial check 45s after boot so dashboard responds immediately on startup
+  const bootTimer = setTimeout(tick, 45 * 1000);
   if (bootTimer.unref) bootTimer.unref();
 
   globalThis._autoHttpProxyTimer = setInterval(tick, HEALTH_CHECK_INTERVAL_MS);

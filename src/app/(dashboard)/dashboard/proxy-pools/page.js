@@ -197,7 +197,7 @@ export default function ProxyPoolsPage() {
           );
         }
       }
-    }, 1000);
+    }, 2500);
     return () => clearInterval(timer);
   }, [autoFetching, farmState?.running, applyProgress?.running, refreshAutoFetchMeta, fetchProxyPools, notify]);
 

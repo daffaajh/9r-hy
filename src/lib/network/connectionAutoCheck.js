@@ -9,7 +9,7 @@ import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { getKiroUsage } from "open-sse/services/usage/kiro.js";
 
-const BOOT_CHECK_DELAY_MS = 25 * 1000; // 25s after server startup
+const BOOT_CHECK_DELAY_MS = 90 * 1000; // 90s after server startup so boot stays fast & responsive
 const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 // Only unambiguous, permanently dead auth/account errors should auto-disable a connection.
@@ -182,7 +182,7 @@ export async function disableDeadConnectionAndReleaseProxy(connOrId, reason = "A
  * - If a connection fails due to a dead proxy (`502 ProxyFetch`), heals the proxy first and re-tests.
  * - If a connection fails with a permanent auth/token/rejected error, automatically disables it (`isActive: false`).
  */
-export async function runConnectionAutoCheck({ provider = null, concurrency = 3 } = {}) {
+export async function runConnectionAutoCheck({ provider = null, concurrency = 1 } = {}) {
   if (globalThis._connAutoCheckInFlight) {
     return globalThis._connAutoCheckInFlight;
   }
@@ -302,6 +302,8 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
           } else {
             skippedTransient += 1;
           }
+          // Gentle pacing between connections so 1-vCPU hosts never lag during background checks
+          await new Promise((r) => setTimeout(r, 600));
         }
       };
 

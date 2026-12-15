@@ -121,8 +121,12 @@ export async function getApiKeyPeriodUsage(key, reset, now = new Date()) {
   return { requests: Number(row?.requests) || 0, cost: row?.cost || 0, tokens: row?.tokens || 0 };
 }
 
-/** Aggregate all-time request count and input/output token usage grouped by API key. */
+const KEY_STATS_CACHE_TTL_MS = 15 * 1000;
+
+/** Aggregate all-time request count and input/output token usage grouped by API key (15s cached). */
 export async function getAllApiKeysUsageStats() {
+  const cached = globalThis._apiKeyUsageStatsCache;
+  if (cached && Date.now() - cached.ts < KEY_STATS_CACHE_TTL_MS) return cached.map;
   const db = await getAdapter();
   const rows = db.all(
     `SELECT apiKey,
@@ -141,6 +145,7 @@ export async function getAllApiKeysUsageStats() {
       completionTokens: Number(row.completionTokens) || 0,
     });
   }
+  globalThis._apiKeyUsageStatsCache = { ts: Date.now(), map };
   return map;
 }
 
@@ -228,8 +233,10 @@ export async function getAllApiKeysIpSummary() {
   return map;
 }
 
-/** Batch daily spend (cost & tokens & requests today) grouped by API key. */
+/** Batch daily spend (cost & tokens & requests today) grouped by API key (15s cached). */
 export async function getAllApiKeysDailySpend(now = new Date()) {
+  const cached = globalThis._apiKeyDailySpendCache;
+  if (cached && Date.now() - cached.ts < KEY_STATS_CACHE_TTL_MS) return cached.map;
   const db = await getAdapter();
   const { start } = limitPeriodBounds("daily", now);
   const rows = db.all(
@@ -250,6 +257,7 @@ export async function getAllApiKeysDailySpend(now = new Date()) {
       tokens: Number(r.tokens) || 0,
     });
   }
+  globalThis._apiKeyDailySpendCache = { ts: Date.now(), map };
   return map;
 }
 
