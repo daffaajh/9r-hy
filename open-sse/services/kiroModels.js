@@ -30,6 +30,8 @@ const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes per credential
 
 /** @type {Map<string, { expiresAt: number, models: any[] }>} */
 const catalogCache = new Map();
+const NEGATIVE_CACHE_TTL_MS = 60 * 1000;
+const negativeCatalogCache = new Map();
 
 /**
  * Strip the `-agentic` and/or `-thinking` suffixes from a synthetic id, if
@@ -238,6 +240,10 @@ export async function resolveKiroModels(credentials, options = {}) {
     if (cached && cached.expiresAt > now) {
       return { models: cached.models, rawModels: cached.rawModels };
     }
+    const negUntil = negativeCatalogCache.get(key);
+    if (negUntil && negUntil > now) {
+      return null;
+    }
   }
 
   let raw;
@@ -265,14 +271,17 @@ export async function resolveKiroModels(credentials, options = {}) {
           credentials.accessToken = next.accessToken;
           if (next.refreshToken) credentials.refreshToken = next.refreshToken;
         } catch (err2) {
+          negativeCatalogCache.set(key, Date.now() + NEGATIVE_CACHE_TTL_MS);
           options.log?.warn?.("KIRO_MODELS", `Retry after refresh failed: ${err2?.message || err2}`);
           return null;
         }
       } else {
+        negativeCatalogCache.set(key, Date.now() + NEGATIVE_CACHE_TTL_MS);
         options.log?.warn?.("KIRO_MODELS", "Token refresh did not return accessToken");
         return null;
       }
     } else {
+      negativeCatalogCache.set(key, Date.now() + NEGATIVE_CACHE_TTL_MS);
       options.log?.warn?.("KIRO_MODELS", `ListAvailableModels failed: ${err?.message || err}`);
       return null;
     }

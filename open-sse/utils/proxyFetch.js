@@ -190,6 +190,43 @@ function safeTargetHost(url) {
   }
 }
 
+const SYSTEM_DNS_SPOOF_CACHE = new Map();
+
+function isSpoofedIp(ip) {
+  if (!ip || typeof ip !== "string") return false;
+  return (
+    ip === "0.0.0.0" ||
+    ip === "::" ||
+    ip === "::1" ||
+    ip.startsWith("127.") ||
+    ip.startsWith("198.18.") ||
+    ip.startsWith("198.19.")
+  );
+}
+
+/**
+ * Only treat system DNS as MITM-hijacked if dns.lookup resolves to loopback/fake-IP
+ * (e.g. Clash/Surge TUN 198.18.x or /etc/hosts 127.0.0.1). On normal Linux/VPS hosts,
+ * system DNS is clean and Undici Happy Eyeballs works far more reliably than a single raw socket.
+ */
+async function isSystemDnsSpoofed(hostname) {
+  const cached = SYSTEM_DNS_SPOOF_CACHE.get(hostname);
+  if (cached && Date.now() < cached.expiry) return cached.spoofed;
+
+  let spoofed = false;
+  try {
+    const dns = await import("dns");
+    const { promisify } = await import("util");
+    const lookup = promisify(dns.lookup);
+    const res = await lookup(hostname);
+    spoofed = isSpoofedIp(res?.address);
+  } catch {
+    spoofed = false;
+  }
+  SYSTEM_DNS_SPOOF_CACHE.set(hostname, { spoofed, expiry: Date.now() + MEMORY_CONFIG.dnsCacheTtlMs });
+  return spoofed;
+}
+
 /**
  * Resolve real IP using Google DNS (bypass system DNS)
  */
@@ -294,7 +331,7 @@ const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519:P-256:P-
 // families, fall over in 250ms — replaces the old global ipv4first flag, which fixed
 // one broken-family network by breaking the other (see claude-code#20240).
 // requestTls must stay TLS-options-only (connect-level options belong in `connect`).
-const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 };
+const EYEBALLS_CONNECT = { autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 1200 };
 function buildConnectOptions(insecure) {
   return { ...EYEBALLS_CONNECT, ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) };
 }
@@ -434,8 +471,26 @@ async function createBypassRequest(parsedUrl, realIP, options) {
 
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
+    let settled = false;
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch {}
+      reject(err);
+    };
+
+    if (options?.signal?.aborted) {
+      return finishErr(options.signal.reason || new Error("Aborted"));
+    }
+    const onAbort = () => finishErr(options.signal?.reason || new Error("Aborted"));
+    options?.signal?.addEventListener?.("abort", onAbort, { once: true });
+
+    socket.setTimeout(6000, () => {
+      finishErr(new Error(`connect ETIMEDOUT ${realIP}:${HTTPS_PORT}`));
+    });
 
     socket.connect(HTTPS_PORT, realIP, () => {
+      socket.setTimeout(0);
       const reqOptions = {
         socket,
         // SNI + cert hostname are validated against the hostname the caller
@@ -454,6 +509,9 @@ async function createBypassRequest(parsedUrl, realIP, options) {
       };
 
       const req = https.request(reqOptions, (res) => {
+        if (settled) return;
+        settled = true;
+        options?.signal?.removeEventListener?.("abort", onAbort);
         const response = {
           ok: res.statusCode >= HTTP_SUCCESS_MIN && res.statusCode < HTTP_SUCCESS_MAX,
           status: res.statusCode,
@@ -470,14 +528,20 @@ async function createBypassRequest(parsedUrl, realIP, options) {
         resolve(response);
       });
 
-      req.on("error", reject);
+      req.on("error", (err) => {
+        options?.signal?.removeEventListener?.("abort", onAbort);
+        finishErr(err);
+      });
       if (options.body) {
         req.write(typeof options.body === "string" ? options.body : JSON.stringify(options.body));
       }
       req.end();
     });
 
-    socket.on("error", reject);
+    socket.on("error", (err) => {
+      options?.signal?.removeEventListener?.("abort", onAbort);
+      finishErr(err);
+    });
   });
 }
 
@@ -570,11 +634,13 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
         console.warn(`[ProxyFetch] Proxy failed, falling back to direct bypass: ${proxyError.message}`);
       }
     }
-    // No proxy — manually resolve real IP to bypass DNS spoof
+    // No proxy — only bypass DNS via Google DNS when system DNS is actually MITM-spoofed
     try {
       const parsedUrl = new URL(targetUrl);
-      const realIP = await resolveRealIP(parsedUrl.hostname);
-      if (realIP) return await createBypassRequest(parsedUrl, realIP, options);
+      if (await isSystemDnsSpoofed(parsedUrl.hostname)) {
+        const realIP = await resolveRealIP(parsedUrl.hostname);
+        if (realIP) return await createBypassRequest(parsedUrl, realIP, options);
+      }
     } catch (error) {
       console.warn(`[ProxyFetch] MITM bypass failed: ${error.message}`);
     }

@@ -108,6 +108,7 @@ export async function DELETE(request, { params }) {
       if (conn?.providerSpecificData?.proxyPoolId !== id) continue;
       const nextSpecific = { ...(conn.providerSpecificData || {}) };
       delete nextSpecific.proxyPoolId;
+      delete nextSpecific.strictProxy;
       await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific });
       unboundConnections += 1;
     }

@@ -19,9 +19,11 @@ export async function createSqlJsAdapter(filePath) {
 
   let dirty = false;
   let saveTimer = null;
-  const SAVE_DEBOUNCE_MS = 100;
+  let writing = false;
+  let needsRewrite = false;
+  const SAVE_DEBOUNCE_MS = 1500;
 
-  function persist() {
+  function persistSync() {
     const data = db.export();
     const tmpPath = `${filePath}.${process.pid}.tmp`;
     try {
@@ -34,15 +36,41 @@ export async function createSqlJsAdapter(filePath) {
     }
   }
 
+  async function persistAsync() {
+    if (writing) {
+      needsRewrite = true;
+      return;
+    }
+    writing = true;
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    try {
+      const data = db.export();
+      dirty = false;
+      await fs.promises.writeFile(tmpPath, Buffer.from(data));
+      await fs.promises.rename(tmpPath, filePath);
+    } catch (e) {
+      dirty = true;
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      console.error("[sqljs] save failed:", e);
+    } finally {
+      writing = false;
+      if (needsRewrite || dirty) {
+        needsRewrite = false;
+        scheduleSave();
+      }
+    }
+  }
+
   function scheduleSave() {
     dirty = true;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
       if (dirty) {
-        try { persist(); } catch (e) { console.error("[sqljs] save failed:", e); }
+        void persistAsync();
       }
     }, SAVE_DEBOUNCE_MS);
+    if (saveTimer.unref) saveTimer.unref();
   }
 
   function paramsObj(params) {
@@ -107,7 +135,7 @@ export async function createSqlJsAdapter(filePath) {
   }
 
   // Flush on shutdown
-  const flush = () => { if (dirty) try { persist(); } catch {} };
+  const flush = () => { if (dirty) try { persistSync(); } catch {} };
   process.on("beforeExit", flush);
   process.on("SIGINT", flush);
   process.on("SIGTERM", flush);
@@ -117,7 +145,7 @@ export async function createSqlJsAdapter(filePath) {
     process.off("beforeExit", flush);
     process.off("SIGINT", flush);
     process.off("SIGTERM", flush);
-    if (dirty) persist();
+    if (dirty) persistSync();
     db.close();
   }
 

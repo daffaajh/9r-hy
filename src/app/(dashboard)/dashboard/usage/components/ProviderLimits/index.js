@@ -612,11 +612,12 @@ export default function ProviderLimits() {
         filterQuotaStateByConnections(prev, visibleConnections),
       );
 
-      await Promise.all(
-        visibleConnections
-          .filter(shouldFetch)
-          .map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
+      // Batch visible quota fetches (max 3 concurrent) to avoid saturating browser sockets & server event loop
+      const toFetch = visibleConnections.filter(shouldFetch);
+      for (let i = 0; i < toFetch.length; i += 3) {
+        const chunk = toFetch.slice(i, i + 3);
+        await Promise.all(chunk.map((conn) => fetchQuota(conn.id, conn.provider)));
+      }
 
       setLastUpdated(new Date());
     } catch (error) {
@@ -641,9 +642,10 @@ export default function ProviderLimits() {
         filterQuotaStateByConnections(prev, visibleConnections),
       );
 
-      await Promise.all(
-        visibleConnections.map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
+      for (let i = 0; i < visibleConnections.length; i += 3) {
+        const chunk = visibleConnections.slice(i, i + 3);
+        await Promise.all(chunk.map((conn) => fetchQuota(conn.id, conn.provider)));
+      }
       setLastUpdated(new Date());
     };
 

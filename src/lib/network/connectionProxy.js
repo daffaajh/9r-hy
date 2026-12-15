@@ -99,9 +99,12 @@ export async function resolveConnectionProxyConfig(
         proxyPool.isActive === true &&
         proxyUrl;
 
-      // Respect explicit strictProxy on either the proxy pool or the connection
-      const effectiveStrictProxy =
-        proxyPool?.strictProxy === true || providerSpecificData?.strictProxy === true;
+      // Respect explicit strictProxy on either the proxy pool or the connection,
+      // ONLY when the pool record actually exists in DB (if the pool was deleted,
+      // keeping strictProxy: true orphaned on the connection traps it forever).
+      const effectiveStrictProxy = Boolean(
+        proxyPool && (proxyPool.strictProxy === true || providerSpecificData?.strictProxy === true)
+      );
       poolStrictProxy = effectiveStrictProxy;
 
       if (isValidPool) {
@@ -173,7 +176,7 @@ export async function resolveConnectionProxyConfig(
     return {
       source: "none",
 
-      proxyPoolId: proxyPoolId || null,
+      proxyPoolId: (poolStrictProxy && proxyPoolId) ? proxyPoolId : null,
       proxyPool: null,
 
       strictProxy: poolStrictProxy,

@@ -136,9 +136,42 @@ const FALLBACK_PROXY_SOURCES = [
   "https://raw.githubusercontent.com/andigwandi/free-proxy/main/proxy_list.txt",
 ];
 
-const FARM_TEST_URL = "https://api.ipify.org";
+// Ping fast anycast endpoints with zero rate-limiting first; fall back to api.ipify.org only if needed
+const FARM_TEST_URLS = [
+  "https://www.gstatic.com/generate_204",
+  "https://cp.cloudflare.com/generate_204",
+  "https://api.ipify.org",
+];
+const FARM_TEST_URL = FARM_TEST_URLS[0];
 const FARM_TEST_METHOD = "GET";
 const FARM_TEST_TIMEOUT_MS = 6000;
+
+async function probeProxyReliable(proxyUrl, timeoutMs = 5500) {
+  let lastResult = { ok: false, error: "probe failed" };
+  for (let i = 0; i < 2; i++) {
+    const res = await testProxyUrl({
+      proxyUrl,
+      testUrl: FARM_TEST_URLS[i],
+      method: FARM_TEST_METHOD,
+      timeoutMs,
+    }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+    if (res?.ok) return res;
+    lastResult = res;
+  }
+  return lastResult;
+}
+
+async function hasDirectInternetConnectivity() {
+  for (const url of FARM_TEST_URLS.slice(0, 2)) {
+    try {
+      const res = await fetch(url, { method: "GET", signal: AbortSignal.timeout(3500) });
+      if (res.ok || res.status === 204) return true;
+    } catch {
+      // try next
+    }
+  }
+  return false;
+}
 
 export const BUILTIN_SOURCE_COUNT = PRIORITY_PROXY_SOURCES.length + FALLBACK_PROXY_SOURCES.length;
 
@@ -842,12 +875,7 @@ export async function applyActiveProxiesOneToOne({
             break;
           }
 
-          const probe = await testProxyUrl({
-            proxyUrl: candidate.proxyUrl,
-            testUrl: FARM_TEST_URL,
-            method: FARM_TEST_METHOD,
-            timeoutMs: 4500,
-          }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+          const probe = await probeProxyReliable(candidate.proxyUrl, 5500);
 
           if (probe?.ok) {
             liveProxy = candidate;
@@ -855,10 +883,20 @@ export async function applyActiveProxiesOneToOne({
             break;
           }
 
-          // Candidate failed live check -> permanently delete it and move to next candidate
-          await deleteProxyPool(candidate.id).catch(() => {});
-          deletedDeadProxies += 1;
-          updateApplyGreenState({ deletedDeadProxies });
+          // Mark failed rather than wiping every unused candidate if outbound network blipped;
+          // only auto-delete up to 5 confirmed dead candidates per apply pass when direct net is healthy.
+          if (deletedDeadProxies < 5 && (await hasDirectInternetConnectivity())) {
+            await deleteProxyPool(candidate.id).catch(() => {});
+            deletedDeadProxies += 1;
+            updateApplyGreenState({ deletedDeadProxies });
+          } else {
+            await updateProxyPool(candidate.id, {
+              isActive: false,
+              testStatus: "error",
+              lastTestedAt: new Date().toISOString(),
+              lastError: probe?.error || "Live test failed",
+            }).catch(() => {});
+          }
         }
 
         if (!liveProxy) {
@@ -1147,7 +1185,17 @@ export async function healDeadProxyForConnection(
       return { healed: false, replaced: false, reason: "no_proxy_pool" };
     }
 
-    // 1. Permanently delete dead proxy pool
+    // Safety guard: if the server itself has no outbound internet or is under extreme CPU load,
+    // NEVER delete any proxies (prevents cascading wipeout of the entire proxy pool table).
+    const internetUp = await hasDirectInternetConnectivity();
+    if (!internetUp) {
+      console.warn(
+        `[AutoHealProxy] Skipping heal for ${connLabel(conn)}: direct internet check failed (keeping proxies intact)`
+      );
+      return { healed: false, replaced: false, reason: "host_network_unavailable" };
+    }
+
+    // 1. Delete dead proxy pool (or mark dead) only after confirming host connectivity works
     await deleteProxyPool(deadPoolId).catch(() => {});
     let deletedDeadCount = 1;
 
@@ -1232,24 +1280,31 @@ export async function healDeadProxyForConnection(
         return ea - eb;
       });
 
+    const MAX_DELETE_PER_HEAL = 5;
     for (let i = 0; i < unusedCandidates.length; i++) {
       const cand = unusedCandidates[i];
       if (skipLiveVerify) {
         return await bindReplacement(cand, cand.elapsedMs, Math.max(0, unusedCandidates.length - i - 1));
       }
-      const probe = await testProxyUrl({
-        proxyUrl: cand.proxyUrl,
-        testUrl: FARM_TEST_URL,
-        method: FARM_TEST_METHOD,
-        timeoutMs: 4500,
-      }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+      const probe = await probeProxyReliable(cand.proxyUrl, 5000);
 
       if (probe?.ok) {
         return await bindReplacement(cand, probe.elapsedMs, Math.max(0, unusedCandidates.length - i - 1));
       }
-      // Candidate is dead -> permanently delete it and keep trying next
-      await deleteProxyPool(cand.id).catch(() => {});
-      deletedDeadCount += 1;
+      if (deletedDeadCount < MAX_DELETE_PER_HEAL) {
+        // Candidate is dead while host net is up -> delete and keep trying next (capped)
+        await deleteProxyPool(cand.id).catch(() => {});
+        deletedDeadCount += 1;
+      } else {
+        // Cap reached -> mark inactive instead of wiping out the entire pool table
+        await updateProxyPool(cand.id, {
+          isActive: false,
+          testStatus: "error",
+          lastTestedAt: new Date().toISOString(),
+          lastError: probe?.error || "Probe failed during heal",
+        }).catch(() => {});
+        break;
+      }
     }
 
     // 3. Unused stock exhausted -> auto-farm fresh live proxies if enabled
@@ -1504,12 +1559,7 @@ export async function pickLiveUnusedProxyForOAuth({
       return buildOAuthProxySelection(cand, cand.elapsedMs, false, geo);
     }
 
-    const probe = await testProxyUrl({
-      proxyUrl: cand.proxyUrl,
-      testUrl: FARM_TEST_URL,
-      method: FARM_TEST_METHOD,
-      timeoutMs: 4500,
-    }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+    const probe = await probeProxyReliable(cand.proxyUrl, 5000);
 
     if (probe?.ok) {
       reservations.set(cand.id, { expiresAt: Date.now() + OAUTH_PROXY_RESERVATION_TTL_MS });

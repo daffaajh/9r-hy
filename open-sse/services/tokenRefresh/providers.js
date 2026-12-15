@@ -382,19 +382,35 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
           ? `https://oidc.${region}.amazonaws.com/token`
           : "https://oidc.us-east-1.amazonaws.com/token";
 
-        const response = await proxyAwareFetch(endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: JSON.stringify({
-            clientId: clientId,
-            clientSecret: clientSecret,
-            refreshToken: refreshToken,
-            grantType: "refresh_token",
-          }),
-        }, proxyOptions);
+        const doAwsRefresh = (freshSocket = false) =>
+          proxyAwareFetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({
+              clientId: clientId,
+              clientSecret: clientSecret,
+              refreshToken: refreshToken,
+              grantType: "refresh_token",
+            }),
+            ...(freshSocket ? { forceFreshSocket: true } : {}),
+          }, proxyOptions);
+
+        let response;
+        try {
+          response = await doAwsRefresh(false);
+        } catch (firstErr) {
+          const msg = String(firstErr?.message || "").toLowerCase();
+          // Transient transport/connect-timeout on one AWS OIDC IP: retry once on a fresh socket
+          if (!msg.includes("[proxyfetch]") && !msg.includes("strictproxy")) {
+            await new Promise((r) => setTimeout(r, 350));
+            response = await doAwsRefresh(true);
+          } else {
+            throw firstErr;
+          }
+        }
 
         if (!response.ok) {
           const errorText = await response.text();
@@ -455,7 +471,12 @@ export async function refreshKiroToken(refreshToken, providerSpecificData, log, 
         ...(await resolveKiroProfileArnPatch(providerSpecificData, tokens.accessToken, tokens.profileArn)),
       };
     } catch (error) {
-      log?.error?.("TOKEN_REFRESH", `Error refreshing Kiro token: ${error?.message || error}`);
+      const causeCode = error?.cause?.code || error?.code || "";
+      const causeMsg = error?.cause?.message || "";
+      const detail = causeCode && !String(error?.message || "").includes(causeCode)
+        ? `${error?.message || error} (${causeCode}${causeMsg && causeMsg !== error?.message ? `: ${causeMsg}` : ""})`
+        : (error?.message || String(error));
+      log?.error?.("TOKEN_REFRESH", `Error refreshing Kiro token: ${detail}`);
       return null;
     }
   }, log);
