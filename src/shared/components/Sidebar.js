@@ -7,6 +7,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { cn } from "@/shared/utils/cn";
 import { APP_CONFIG, UPDATER_CONFIG } from "@/shared/constants/config";
+import { CHANGELOG_STORAGE_KEY } from "@/shared/constants/changelog";
 import { MEDIA_PROVIDER_KINDS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import useSettingsStore from "@/store/settingsStore";
@@ -38,6 +39,9 @@ const debugItems = [
 const systemItems = [
   { href: "/dashboard/proxy-pools", label: "Proxy Pools", icon: "lan" },
   { href: "/dashboard/health-monitor", label: "Health Monitor", icon: "monitor_heart" },
+  { href: "/dashboard/alerts", label: "Alerts", icon: "notifications_active" },
+  { href: "/dashboard/playground", label: "Playground", icon: "science" },
+  { href: "/dashboard/changelog", label: "Changelog", icon: "history" },
   { href: "/dashboard/skills", label: "Skills", icon: "extension" },
 ];
 
@@ -48,6 +52,15 @@ export default function Sidebar({ onClose }) {
   const [updateInfo, setUpdateInfo] = useState(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
+  const [hasUnreadChangelog, setHasUnreadChangelog] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (typeof window === "undefined") return;
+      const seen = window.localStorage.getItem(CHANGELOG_STORAGE_KEY);
+      if (seen !== APP_CONFIG.version) setHasUnreadChangelog(true);
+    } catch {}
+  }, [pathname]);
   const [shutdownCountdown, setShutdownCountdown] = useState(0);
   const [enableTranslator, setEnableTranslator] = useState(false);
   const { copied, copy } = useCopyToClipboard(2000);
@@ -122,17 +135,29 @@ export default function Sidebar({ onClose }) {
 
         {/* Logo */}
         <div className="px-5 py-3 flex flex-col gap-2">
-          <Link href="/dashboard" className="flex items-center gap-3">
-            <div className="flex items-center justify-center size-9 rounded-[12px] bg-gradient-to-br from-brand-500 to-brand-700 ring-1 ring-black/5 dark:ring-white/10">
+          <div className="flex items-center gap-3">
+            <Link href="/dashboard" className="flex items-center justify-center size-9 rounded-[12px] bg-gradient-to-br from-brand-500 to-brand-700 ring-1 ring-black/5 dark:ring-white/10 shrink-0">
               <span className="material-symbols-outlined text-white text-[20px]">hub</span>
-            </div>
-            <div className="flex flex-col">
-              <h1 className="text-lg font-semibold tracking-tight text-text-main">
+            </Link>
+            <div className="flex flex-col min-w-0">
+              <Link href="/dashboard" className="text-lg font-semibold tracking-tight text-text-main hover:opacity-90 truncate">
                 {APP_CONFIG.name}
-              </h1>
-              <span className="text-xs text-text-muted">v{APP_CONFIG.version}</span>
+              </Link>
+              <Link
+                href="/dashboard/changelog"
+                onClick={onClose}
+                title="View version changelog"
+                className="inline-flex items-center gap-1.5 text-xs text-text-muted hover:text-primary transition-colors w-fit"
+              >
+                <span>v{APP_CONFIG.version}</span>
+                {hasUnreadChangelog && (
+                  <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-emerald-500">
+                    NEW
+                  </span>
+                )}
+              </Link>
             </div>
-          </Link>
+          </div>
           {updateInfo && (
             <div className="flex flex-col gap-1.5 rounded p-1 -m-1">
               <span className="text-xs font-semibold text-green-700 dark:text-amber-500">

@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { testSingleConnection } from "./testUtils.js";
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
-import { isPermanentAccountFailure, disableDeadConnectionAndReleaseProxy } from "@/lib/network/connectionAutoCheck.js";
+import {
+  isPermanentAccountFailure,
+  recordDeadAccountStrike,
+  resetDeadAccountStrikes,
+} from "@/lib/network/connectionAutoCheck.js";
 
 // POST /api/providers/[id]/test - Test connection (with automatic dead-proxy self-healing & dead-account auto-disable)
 export async function POST(request, { params }) {
@@ -28,10 +32,14 @@ export async function POST(request, { params }) {
 
     let autoDisabled = false;
     let releasedProxyPoolId = null;
-    if (!result.valid && isPermanentAccountFailure(result.error)) {
-      const res = await disableDeadConnectionAndReleaseProxy(id, result.error);
+    let deadStrikes = 0;
+    if (result.valid) {
+      await resetDeadAccountStrikes(id).catch(() => {});
+    } else if (isPermanentAccountFailure(result.error)) {
+      const res = await recordDeadAccountStrike(id, result.error);
       autoDisabled = res.disabled;
       releasedProxyPoolId = res.releasedProxyPoolId;
+      deadStrikes = res.strikes || 0;
     }
 
     return NextResponse.json({
@@ -41,6 +49,7 @@ export async function POST(request, { params }) {
       proxyHealed,
       newProxyUrl,
       autoDisabled,
+      deadStrikes,
       releasedProxyPoolId,
     });
   } catch (error) {

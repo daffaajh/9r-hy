@@ -74,11 +74,19 @@ const LIVE_MODEL_RESOLVERS = {
   minimax: (conn) => resolveMiniMaxModels(conn),
   opencode: async (conn) => {
     try {
+      const cache = globalThis._opencodeFreeModelsCache;
+      if (cache && Date.now() - cache.ts < 10 * 60 * 1000 && cache.models.length > 0) {
+        return { models: cache.models };
+      }
       const res = await fetch("https://opencode.ai/zen/v1/models", {
-        headers: { "x-opencode-client": "desktop" },
+        headers: {
+          "x-opencode-client": "cli",
+          "User-Agent": process.env.OPENCODE_UA || "opencode/latest/2.0.26/cli",
+        },
         cache: "no-store",
+        signal: AbortSignal.timeout(6000),
       });
-      if (!res.ok) return null;
+      if (!res.ok) return cache?.models?.length ? { models: cache.models } : null;
       const data = await res.json();
       const raw = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
       const KNOWN_FREE = new Set(["big-pickle"]);
@@ -99,9 +107,15 @@ const LIVE_MODEL_RESOLVERS = {
           if (m.capabilities?.tools?.supported) caps.tools = true;
           return { id, name: m.name || id, capabilities: Object.keys(caps).length ? caps : undefined };
         });
-      return models.length ? { models } : null;
+      if (models.length) {
+        globalThis._opencodeFreeModelsCache = { ts: Date.now(), models };
+        return { models };
+      }
+      return cache?.models?.length ? { models: cache.models } : null;
     } catch {
-      return null;
+      return globalThis._opencodeFreeModelsCache?.models?.length
+        ? { models: globalThis._opencodeFreeModelsCache.models }
+        : null;
     }
   },
   kiro: async (conn) => {

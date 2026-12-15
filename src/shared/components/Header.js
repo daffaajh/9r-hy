@@ -142,6 +142,27 @@ const getPageInfo = (pathname) => {
       icon: "monitor_heart",
       breadcrumbs: [],
     };
+  if (pathname.includes("/alerts"))
+    return {
+      title: "Alerts",
+      description: "Discord webhook alerts & security/system event history",
+      icon: "notifications_active",
+      breadcrumbs: [],
+    };
+  if (pathname.includes("/playground"))
+    return {
+      title: "Playground",
+      description: "Live streaming chat test & side-by-side model latency benchmark",
+      icon: "science",
+      breadcrumbs: [],
+    };
+  if (pathname.includes("/changelog"))
+    return {
+      title: "Changelog",
+      description: "Permanent version-by-version release notes & update history",
+      icon: "history",
+      breadcrumbs: [],
+    };
   if (pathname.includes("/skills"))
     return {
       title: "Agent Skills",

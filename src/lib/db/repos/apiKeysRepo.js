@@ -159,6 +159,20 @@ function trackIpRate(apiKeyId, ip, count = 1) {
   const arr = (globalThis._apiKeyIpRateWindow.get(key) || []).filter((ts) => ts >= cutoff);
   for (let i = 0; i < Math.min(count, 10); i++) arr.push(now);
   globalThis._apiKeyIpRateWindow.set(key, arr);
+  if (arr.length >= SPAM_RPM_THRESHOLD) {
+    import("@/lib/alerts/alertManager.js")
+      .then(({ recordAndDispatchAlert }) =>
+        recordAndDispatchAlert({
+          type: "spam",
+          severity: "warning",
+          title: "API Key Spam Detected",
+          message: `IP ${ip} reached ${arr.length} req/min on API key ${apiKeyId}.`,
+          dedupeKey: `spam:${apiKeyId}:${ip}`,
+          meta: { IP: ip, RPM: `${arr.length}/min`, KeyID: apiKeyId },
+        })
+      )
+      .catch(() => {});
+  }
 }
 
 /** Get live 60s RPM & spam status for an API key (and per IP). */

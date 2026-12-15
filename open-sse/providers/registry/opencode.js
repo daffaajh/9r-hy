@@ -44,7 +44,6 @@ export default {
     { id: "nemotron-3.5-super-vl-free", name: "Nemotron 3.5 Super VL Free" },
     { id: "nemotron-3.5-lightning-free", name: "Nemotron 3.5 Lightning Free" },
     { id: "hy4-flash-free", name: "Hy4 Flash Free" },
-    { id: "seaglass-alpha-free", name: "Seaglass Alpha Free" },
     { id: "subq-savant-1.4-free", name: "SubQ Savant 1.4 Free" },
     { id: "muse-ember-1.1-free", name: "Muse Ember 1.1 Free" },
     { id: "flint-v1.1-free", name: "Flint V1.1 Free" },

@@ -1178,6 +1178,20 @@ export async function healDeadProxyForConnection(
       console.log(
         `[AutoHealProxy] ${connLabel(conn)}: deleted ${deletedDeadCount} dead proxy(ies) → bound live ${replacement.proxyUrl} (${elapsedMs ?? "?"}ms) | reason=${String(reason).slice(0, 80)}`
       );
+      if (remainingUnused < 5) {
+        import("@/lib/alerts/alertManager.js")
+          .then(({ recordAndDispatchAlert }) =>
+            recordAndDispatchAlert({
+              type: "low_proxy",
+              severity: remainingUnused === 0 ? "critical" : "warning",
+              title: "Low Unused Proxy Stock",
+              message: `Only ${remainingUnused} unused green proxy remaining after self-healing ${connLabel(conn)}.`,
+              dedupeKey: "low_proxy_stock",
+              meta: { RemainingUnused: remainingUnused, Connection: connLabel(conn) },
+            })
+          )
+          .catch(() => {});
+      }
       return {
         healed: true,
         replaced: true,

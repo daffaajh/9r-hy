@@ -148,6 +148,18 @@ export async function POST(request) {
     const { remainingBeforeLock } = recordFail(ip);
     const postLock = checkLock(ip);
     if (postLock.locked) {
+      import("@/lib/alerts/alertManager.js")
+        .then(({ recordAndDispatchAlert }) =>
+          recordAndDispatchAlert({
+            type: "brute_force",
+            severity: "critical",
+            title: "Dashboard Brute-Force Lockout",
+            message: `IP ${ip} exceeded failed login attempts and was locked for ${postLock.retryAfter}s.`,
+            dedupeKey: `brute_force:${ip}`,
+            meta: { IP: ip, UserAgent: (request.headers.get("user-agent") || "unknown").slice(0, 120) },
+          })
+        )
+        .catch(() => {});
       return NextResponse.json(
         { error: `Too many failed attempts. Try again in ${postLock.retryAfter}s. ${RESET_HINT}`, retryAfter: postLock.retryAfter, resetHint: RESET_HINT },
         { status: 429, headers: { "Retry-After": String(postLock.retryAfter) } }

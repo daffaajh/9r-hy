@@ -9,7 +9,11 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
 import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
-import { isPermanentAccountFailure, disableDeadConnectionAndReleaseProxy } from "@/lib/network/connectionAutoCheck.js";
+import {
+  isPermanentAccountFailure,
+  recordDeadAccountStrike,
+  resetDeadAccountStrikes,
+} from "@/lib/network/connectionAutoCheck.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -179,7 +183,7 @@ export async function GET(request, { params }) {
       } catch (refreshError) {
         console.error("[Usage API] Credential refresh failed:", refreshError);
         if (isPermanentAccountFailure(refreshError?.message)) {
-          await disableDeadConnectionAndReleaseProxy(connection, refreshError.message).catch(() => {});
+          await recordDeadAccountStrike(connection, refreshError.message).catch(() => {});
         }
         return Response.json({
           error: `Credential refresh failed: ${refreshError.message}`
@@ -207,24 +211,24 @@ export async function GET(request, { params }) {
       }
     }
 
-    // If quota API still reports a permanently rejected token (e.g. Kiro "rejected the current token"),
-    // auto-disable the dead connection and release its proxy back to Unused.
+    // 2-strike auto-disable: only disable after 2 consecutive failures
     if (usage?.message && isPermanentAccountFailure(usage.message) && connection.isActive !== false) {
-      await disableDeadConnectionAndReleaseProxy(connection, usage.message).catch(() => {});
-      usage = { ...usage, autoDisabled: true };
+      const strikeRes = await recordDeadAccountStrike(connection, usage.message).catch(() => null);
+      if (strikeRes?.disabled) usage = { ...usage, autoDisabled: true };
     } else if (
       usage?.quotas &&
       Object.keys(usage.quotas).length > 0 &&
       !usage.message &&
-      connection.isActive !== false &&
-      ["unavailable", "error", "expired"].includes(connection.testStatus)
+      connection.isActive !== false
     ) {
-      // Live quota succeeded on an active account -> clear stale unavailable/error badge
-      await updateProviderConnection(connection.id, {
-        testStatus: "active",
-        lastError: null,
-        lastErrorAt: null,
-      }).catch(() => {});
+      await resetDeadAccountStrikes(connection).catch(() => {});
+      if (["unavailable", "error", "expired"].includes(connection.testStatus)) {
+        await updateProviderConnection(connection.id, {
+          testStatus: "active",
+          lastError: null,
+          lastErrorAt: null,
+        }).catch(() => {});
+      }
     }
 
     if (isRateLimited) {

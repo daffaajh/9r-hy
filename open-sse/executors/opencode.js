@@ -404,6 +404,54 @@ function dropAdaptiveReasoningEffort(body) {
   if (body?.reasoning_effort === "auto") delete body.reasoning_effort;
 }
 
+/**
+ * Mirror OpenCode CLI prompt-caching hints so OpenCode Zen caches system prompt,
+ * tools, and conversation prefixes (dramatically reducing billed input tokens).
+ */
+function applyOpencodePromptCaching(body, sessionId, { isResponses = false, isMessages = false } = {}) {
+  if (!body || typeof body !== "object") return;
+  if (sessionId && !body.prompt_cache_key && !isMessages) {
+    body.prompt_cache_key = sessionId;
+  }
+  if (!isResponses && !isMessages && body.stream === true && !body.stream_options) {
+    body.stream_options = { include_usage: true };
+  }
+  // Attach ephemeral cache_control breakpoints to system message and last tool definition
+  if (!isResponses && Array.isArray(body.messages) && body.messages.length > 0) {
+    const first = body.messages[0];
+    if (first?.role === "system") {
+      if (typeof first.content === "string" && first.content.length >= 256) {
+        first.content = [{ type: "text", text: first.content, cache_control: { type: "ephemeral" } }];
+      } else if (Array.isArray(first.content) && first.content.length > 0) {
+        const lastPart = first.content[first.content.length - 1];
+        if (lastPart && typeof lastPart === "object" && !lastPart.cache_control) {
+          lastPart.cache_control = { type: "ephemeral" };
+        }
+      }
+    }
+    // Also mark the second-to-last non-system message in multi-turn conversations for prefix caching
+    if (body.messages.length >= 4) {
+      const target = body.messages[body.messages.length - 2];
+      if (target && typeof target === "object") {
+        if (typeof target.content === "string" && target.content.length >= 256) {
+          target.content = [{ type: "text", text: target.content, cache_control: { type: "ephemeral" } }];
+        } else if (Array.isArray(target.content) && target.content.length > 0) {
+          const lastPart = target.content[target.content.length - 1];
+          if (lastPart && typeof lastPart === "object" && !lastPart.cache_control) {
+            lastPart.cache_control = { type: "ephemeral" };
+          }
+        }
+      }
+    }
+  }
+  if (!isResponses && Array.isArray(body.tools) && body.tools.length > 0) {
+    const lastTool = body.tools[body.tools.length - 1];
+    if (lastTool && typeof lastTool === "object" && !lastTool.cache_control) {
+      lastTool.cache_control = { type: "ephemeral" };
+    }
+  }
+}
+
 export class OpenCodeExecutor extends BaseExecutor {
   constructor() {
     super("opencode", PROVIDERS.opencode);
@@ -452,9 +500,12 @@ export class OpenCodeExecutor extends BaseExecutor {
       // already supplied tools. ZCode/Claude Code requests normally have
       // non-empty tool arrays; skipping cloaking here triggers 403 FreeTierError.
       applyFingerprintTools(body, true);
+      applyOpencodePromptCaching(body, credentials?.[SESSION_FIELD], { isResponses: true });
     } else if (body && typeof body === "object") {
+      const isMsg = isMessagesModel(model || body?.model);
       dropAdaptiveReasoningEffort(body);
-      applyFingerprintTools(body, false, { claude: isMessagesModel(model || body?.model) });
+      applyFingerprintTools(body, false, { claude: isMsg });
+      applyOpencodePromptCaching(body, credentials?.[SESSION_FIELD], { isMessages: isMsg });
     }
     return injectReasoningContent({ provider: this.provider, model, body });
   }
@@ -466,7 +517,7 @@ export class OpenCodeExecutor extends BaseExecutor {
   // URL through when one is). Fail-open: without wreq-js the request still goes
   // out on native fetch instead of erroring here.
   async execute(args) {
-    const credentials = this.prepareRequestCredentials(args);
+    let credentials = this.prepareRequestCredentials(args);
     const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
       method: options.method,
       headers: options.headers,
@@ -480,15 +531,20 @@ export class OpenCodeExecutor extends BaseExecutor {
     // Please try again later." even after the request passes the TLS gate, and
     // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
     // the body (a stream, so never read the original), retry transient overloads
-    // with backoff, and hand back every other response untouched.
+    // with backoff, and auto re-mint once on spent sessions.
+    let retriedFreshSession = false;
     for (let attempt = 1; ; attempt++) {
       const result = await run();
       const rejection = await classifyRejection(result?.response);
       if (rejection === "session") {
-        // A client-supplied native session is not ours to replace; this only
-        // drops ids we minted, so the next request starts on a fresh one.
-        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
-          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+        // A client-supplied native session is not ours to replace; only drop & re-mint ids we minted.
+        const dropped = forgetOpencodeSession(credentials[SESSION_FIELD]);
+        if (dropped && !retriedFreshSession && !args.signal?.aborted) {
+          retriedFreshSession = true;
+          try { await result.response?.body?.cancel?.(); } catch {}
+          credentials = { ...credentials, [SESSION_FIELD]: generateSessionId() };
+          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: re-minted fresh session and retrying`);
+          continue;
         }
         return result;
       }

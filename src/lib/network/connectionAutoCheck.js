@@ -77,6 +77,59 @@ export function getConnectionAutoCheckStatus() {
   );
 }
 
+const REQUIRED_DEAD_STRIKES = 2;
+
+/**
+ * Reset consecutive dead-account strikes when a connection succeeds.
+ */
+export async function resetDeadAccountStrikes(connOrId) {
+  const conn = typeof connOrId === "string"
+    ? await getProviderConnectionById(connOrId).catch(() => null)
+    : connOrId;
+  if (!conn) return;
+  const curStrikes = Number(conn?.providerSpecificData?.deadStrikeCount || 0);
+  if (curStrikes <= 0) return;
+  const nextSpecific = { ...(conn.providerSpecificData || {}) };
+  delete nextSpecific.deadStrikeCount;
+  delete nextSpecific.lastDeadStrikeAt;
+  await updateProviderConnection(conn.id, { providerSpecificData: nextSpecific }).catch(() => {});
+}
+
+/**
+ * 2-Strike Auto-Disable:
+ * - Strike 1/2: records strike in DB without disabling the account (waits for next check).
+ * - Strike 2/2 (consecutive): disables the account and releases its proxy back to Unused.
+ */
+export async function recordDeadAccountStrike(connOrId, reason = "Account unavailable") {
+  const conn = typeof connOrId === "string"
+    ? await getProviderConnectionById(connOrId).catch(() => null)
+    : connOrId;
+  if (!conn) return { disabled: false, strikes: 0, releasedProxyPoolId: null };
+
+  const prevStrikes = Number(conn?.providerSpecificData?.deadStrikeCount || 0);
+  const nextStrikes = prevStrikes + 1;
+
+  if (nextStrikes < REQUIRED_DEAD_STRIKES) {
+    const nextSpecific = {
+      ...(conn.providerSpecificData || {}),
+      deadStrikeCount: nextStrikes,
+      lastDeadStrikeAt: new Date().toISOString(),
+    };
+    await updateProviderConnection(conn.id, {
+      lastError: String(reason || "Account check failed").slice(0, 240),
+      lastErrorAt: new Date().toISOString(),
+      providerSpecificData: nextSpecific,
+    }).catch(() => {});
+    console.warn(
+      `[AutoCheck] Strike ${nextStrikes}/${REQUIRED_DEAD_STRIKES} for ${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 8)}) — keeping active until next check confirms failure: ${String(reason).slice(0, 120)}`
+    );
+    return { disabled: false, strikes: nextStrikes, releasedProxyPoolId: null };
+  }
+
+  const res = await disableDeadConnectionAndReleaseProxy(conn, reason);
+  return { ...res, strikes: nextStrikes };
+}
+
 /**
  * Disable a permanently dead connection AND release its bound proxy pool back to
  * the Unused / standby list so healthy active connections can reuse it.
@@ -89,6 +142,8 @@ export async function disableDeadConnectionAndReleaseProxy(connOrId, reason = "A
 
   const boundPoolId = conn?.providerSpecificData?.proxyPoolId || null;
   const nextSpecific = { ...(conn.providerSpecificData || {}) };
+  delete nextSpecific.deadStrikeCount;
+  delete nextSpecific.lastDeadStrikeAt;
   let releasedProxyPoolId = null;
 
   if (boundPoolId && boundPoolId !== "__none__") {
@@ -100,7 +155,7 @@ export async function disableDeadConnectionAndReleaseProxy(connOrId, reason = "A
     isActive: false,
     testStatus: "unavailable",
     lastError: String(reason || "Account unavailable").slice(0, 240),
-    ...(releasedProxyPoolId ? { providerSpecificData: nextSpecific } : {}),
+    providerSpecificData: nextSpecific,
   }).catch(() => {});
 
   if (releasedProxyPoolId) {
@@ -224,23 +279,26 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 3 
           checked += 1;
           if (res.valid) {
             healthy += 1;
+            await resetDeadAccountStrikes(conn).catch(() => {});
             continue;
           }
 
           if (isPermanentAccountFailure(res.error)) {
             const reason = String(res.error || "Account unavailable").slice(0, 240);
-            const { releasedProxyPoolId } = await disableDeadConnectionAndReleaseProxy(conn, reason);
-            disabled += 1;
-            disabledConnections.push({
-              id: conn.id,
-              provider: conn.provider,
-              name: conn.name || conn.email || conn.id.slice(0, 8),
-              error: reason,
-              releasedProxyPoolId,
-            });
-            console.warn(
-              `[AutoCheck] Auto-disabled dead connection: ${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 8)})${releasedProxyPoolId ? ` + released proxy ${releasedProxyPoolId} → Unused` : ""} — ${reason}`
-            );
+            const strikeRes = await recordDeadAccountStrike(conn, reason);
+            if (strikeRes.disabled) {
+              disabled += 1;
+              disabledConnections.push({
+                id: conn.id,
+                provider: conn.provider,
+                name: conn.name || conn.email || conn.id.slice(0, 8),
+                error: reason,
+                releasedProxyPoolId: strikeRes.releasedProxyPoolId,
+              });
+              console.warn(
+                `[AutoCheck] Auto-disabled dead connection (2/2 strikes): ${conn.provider} (${conn.name || conn.email || conn.id.slice(0, 8)})${strikeRes.releasedProxyPoolId ? ` + released proxy ${strikeRes.releasedProxyPoolId} → Unused` : ""} — ${reason}`
+              );
+            }
           } else {
             skippedTransient += 1;
           }
