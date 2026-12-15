@@ -1289,3 +1289,222 @@ export async function healDeadProxyForConnection(
     release();
   }
 }
+
+// ---------------------------------------------------------------------------
+// Automatic OAuth Login Proxy (pick unused green proxy -> route login -> bind 1:1)
+// ---------------------------------------------------------------------------
+const OAUTH_PROXY_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+function getOAuthProxyReservations() {
+  if (!globalThis._oauthProxyReservations) {
+    globalThis._oauthProxyReservations = new Map();
+  }
+  const now = Date.now();
+  for (const [poolId, entry] of globalThis._oauthProxyReservations.entries()) {
+    if (!entry || entry.expiresAt <= now) {
+      globalThis._oauthProxyReservations.delete(poolId);
+    }
+  }
+  return globalThis._oauthProxyReservations;
+}
+
+function getOAuthFlowProxyMap() {
+  if (!globalThis._oauthFlowProxyMap) {
+    globalThis._oauthFlowProxyMap = new Map();
+  }
+  const now = Date.now();
+  for (const [key, entry] of globalThis._oauthFlowProxyMap.entries()) {
+    if (!entry || entry.expiresAt <= now) {
+      globalThis._oauthFlowProxyMap.delete(key);
+    }
+  }
+  return globalThis._oauthFlowProxyMap;
+}
+
+function buildOAuthProxySelection(pool, elapsedMs = null, reusedExisting = false) {
+  if (!pool?.id || !pool?.proxyUrl) return null;
+  return {
+    poolId: pool.id,
+    proxyUrl: pool.proxyUrl,
+    elapsedMs: Number.isFinite(elapsedMs) ? elapsedMs : (Number.isFinite(pool.elapsedMs) ? pool.elapsedMs : null),
+    reusedExisting,
+    proxyOptions: {
+      enabled: true,
+      url: pool.proxyUrl,
+      proxyPoolId: pool.id,
+      strictProxy: true,
+    },
+  };
+}
+
+/**
+ * Automatically pick a live, unused green proxy for an OAuth login flow.
+ * - If reconnecting an existing connection that already has a bound proxy, reuses that exact proxy.
+ * - Otherwise picks the fastest unused green proxy, live-verifies it (auto-deleting dead candidates),
+ *   and temporarily reserves it so concurrent logins never share the same proxy.
+ * - Returns null if no unused proxy is available (caller falls back gracefully to direct).
+ */
+export async function pickLiveUnusedProxyForOAuth({
+  reconnectConnectionId = null,
+  skipLiveVerify = false,
+  excludePoolIds = [],
+  maxProbeAttempts = 12,
+} = {}) {
+  const excluded = new Set(Array.isArray(excludePoolIds) ? excludePoolIds : []);
+  const [allPools, allConns] = await Promise.all([
+    getProxyPools().catch(() => []),
+    getProviderConnections().catch(() => []),
+  ]);
+
+  if (reconnectConnectionId) {
+    const existingConn = allConns.find((c) => c.id === String(reconnectConnectionId));
+    const existingPoolId = existingConn?.providerSpecificData?.proxyPoolId;
+    if (existingPoolId && !excluded.has(existingPoolId)) {
+      const existingPool = allPools.find((p) => p.id === existingPoolId && p.proxyUrl && p.isActive !== false);
+      if (existingPool) {
+        return buildOAuthProxySelection(existingPool, existingPool.elapsedMs, true);
+      }
+    }
+  }
+
+  const reservations = getOAuthProxyReservations();
+  const inUsePoolIds = new Set(
+    allConns
+      .map((c) => c?.providerSpecificData?.proxyPoolId)
+      .filter(Boolean)
+  );
+
+  const candidates = allPools
+    .filter(
+      (p) =>
+        p?.id &&
+        p?.proxyUrl &&
+        !excluded.has(p.id) &&
+        p.isActive !== false &&
+        p.testStatus === "active" &&
+        p.usageState !== "used" &&
+        !p.boundConnectionId &&
+        !inUsePoolIds.has(p.id) &&
+        !reservations.has(p.id)
+    )
+    .sort((a, b) => {
+      const ea = Number.isFinite(a.elapsedMs) ? a.elapsedMs : 999999;
+      const eb = Number.isFinite(b.elapsedMs) ? b.elapsedMs : 999999;
+      return ea - eb;
+    });
+
+  let attempts = 0;
+  for (const cand of candidates) {
+    if (attempts >= maxProbeAttempts) break;
+    attempts += 1;
+
+    if (skipLiveVerify) {
+      reservations.set(cand.id, { expiresAt: Date.now() + OAUTH_PROXY_RESERVATION_TTL_MS });
+      return buildOAuthProxySelection(cand, cand.elapsedMs, false);
+    }
+
+    const probe = await testProxyUrl({
+      proxyUrl: cand.proxyUrl,
+      testUrl: FARM_TEST_URL,
+      method: FARM_TEST_METHOD,
+      timeoutMs: 4500,
+    }).catch((err) => ({ ok: false, error: err?.message || "probe failed" }));
+
+    if (probe?.ok) {
+      reservations.set(cand.id, { expiresAt: Date.now() + OAUTH_PROXY_RESERVATION_TTL_MS });
+      return buildOAuthProxySelection(cand, probe.elapsedMs, false);
+    }
+
+    // Dead unused proxy -> delete permanently and try next candidate
+    await deleteProxyPool(cand.id).catch(() => {});
+  }
+
+  return null;
+}
+
+export function registerOAuthFlowProxy(flowKey, selection) {
+  if (!flowKey || !selection?.poolId) return;
+  const expiresAt = Date.now() + OAUTH_PROXY_RESERVATION_TTL_MS;
+  getOAuthFlowProxyMap().set(flowKey, {
+    poolId: selection.poolId,
+    proxyUrl: selection.proxyUrl,
+    elapsedMs: selection.elapsedMs ?? null,
+    reusedExisting: !!selection.reusedExisting,
+    expiresAt,
+  });
+  if (!selection.reusedExisting) {
+    getOAuthProxyReservations().set(selection.poolId, { expiresAt, flowKey });
+  }
+}
+
+export function releaseOAuthFlowProxy(flowKey, poolId = null) {
+  const flowMap = getOAuthFlowProxyMap();
+  const entry = flowKey ? flowMap.get(flowKey) : null;
+  if (flowKey) flowMap.delete(flowKey);
+  const targetPoolId = poolId || entry?.poolId || null;
+  if (targetPoolId) {
+    getOAuthProxyReservations().delete(targetPoolId);
+  }
+}
+
+export async function resolveOAuthFlowProxy(flowKey, fallbackPoolId = null) {
+  const entry = flowKey ? getOAuthFlowProxyMap().get(flowKey) : null;
+  const targetPoolId = entry?.poolId || fallbackPoolId || null;
+  if (!targetPoolId) return null;
+
+  if (entry?.proxyUrl) {
+    return buildOAuthProxySelection(
+      { id: entry.poolId, proxyUrl: entry.proxyUrl, elapsedMs: entry.elapsedMs },
+      entry.elapsedMs,
+      !!entry.reusedExisting
+    );
+  }
+
+  const allPools = await getProxyPools().catch(() => []);
+  const pool = allPools.find((p) => p.id === targetPoolId && p.proxyUrl);
+  if (!pool) return null;
+  return buildOAuthProxySelection(pool, pool.elapsedMs, false);
+}
+
+/**
+ * Permanently bind the OAuth login proxy 1:1 to the newly connected provider account.
+ */
+export async function bindProxyPoolToOAuthConnection(connection, selection, flowKey = null) {
+  const poolId = selection?.poolId || null;
+  const proxyUrl = selection?.proxyUrl || null;
+  releaseOAuthFlowProxy(flowKey, poolId);
+
+  if (!connection?.id || !poolId) {
+    return { bound: false };
+  }
+
+  try {
+    const prevSpecific = { ...(connection.providerSpecificData || {}) };
+    await updateProviderConnection(connection.id, {
+      providerSpecificData: {
+        ...prevSpecific,
+        proxyPoolId: poolId,
+        strictProxy: true,
+      },
+    });
+    await updateProxyPool(poolId, {
+      usageState: "used",
+      boundConnectionId: connection.id,
+      boundConnectionLabel: connLabel(connection),
+      isActive: true,
+      testStatus: "active",
+      lastTestedAt: new Date().toISOString(),
+      lastError: null,
+      strictProxy: true,
+      ...(Number.isFinite(selection.elapsedMs) ? { elapsedMs: selection.elapsedMs } : {}),
+    }).catch(() => {});
+
+    console.log(
+      `[OAuthProxy] Auto-bound ${proxyUrl || poolId} (1:1) -> ${connLabel(connection)}`
+    );
+    return { bound: true, poolId, proxyUrl };
+  } catch (err) {
+    console.warn(`[OAuthProxy] Failed to bind ${poolId} -> ${connection.id}:`, err?.message || err);
+    return { bound: false, error: err?.message || String(err) };
+  }
+}

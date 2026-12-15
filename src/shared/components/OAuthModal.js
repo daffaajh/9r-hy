@@ -133,7 +133,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   }, [authData]);
 
   // Poll for device code token
-  const startPolling = useCallback(async (deviceCode, codeVerifier, interval, extraData, deadlineMs) => {
+  const startPolling = useCallback(async (deviceCode, codeVerifier, interval, extraData, deadlineMs, proxyPoolId = null) => {
     pollingAbortRef.current = false;
     setPolling(true);
     // Honor the upstream's expires_in when supplied (qoder sets 300s) so we
@@ -163,7 +163,13 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         const res = await fetch(`/api/oauth/${provider}/poll`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceCode, codeVerifier, extraData, ...(reconnectConnectionId ? { reconnectConnectionId } : {}) }),
+          body: JSON.stringify({
+            deviceCode,
+            codeVerifier,
+            extraData,
+            ...(proxyPoolId ? { proxyPoolId } : {}),
+            ...(reconnectConnectionId ? { reconnectConnectionId } : {}),
+          }),
         });
 
         const data = await res.json();
@@ -305,6 +311,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         setStep("waiting");
 
         const deviceCodeUrl = new URL(`/api/oauth/${provider}/device-code`, window.location.origin);
+        if (reconnectConnectionId) {
+          deviceCodeUrl.searchParams.set("reconnect_connection_id", reconnectConnectionId);
+        }
         if (provider === "kiro" && idcConfig?.startUrl) {
           deviceCodeUrl.searchParams.set("start_url", idcConfig.startUrl);
           if (idcConfig.region) {
@@ -358,6 +367,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
           Number.isFinite(data.expires_in) && data.expires_in > 0
             ? data.expires_in * 1000
             : undefined,
+          data.oauthProxy?.poolId || null,
         );
         return;
       }
@@ -953,6 +963,14 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
                   </div>
                 </div>
               )}
+              {deviceData.oauthProxy?.proxyUrl && (
+                <div className="mt-3 flex items-center justify-center gap-1.5 text-xs text-emerald-400">
+                  <span className="material-symbols-outlined text-[15px]">vpn_lock</span>
+                  <span>
+                    Auto Proxy: <code className="font-mono">{deviceData.oauthProxy.proxyUrl}</code> (bound 1:1 on connect)
+                  </span>
+                </div>
+              )}
             </div>
             {polling && (
               <div className="flex items-center justify-center gap-2 text-sm text-text-muted">
@@ -973,6 +991,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
             <p className="text-sm text-text-muted mb-4">
               Your {providerInfo.name} account has been connected.
             </p>
+            {deviceData?.oauthProxy?.proxyUrl && (
+              <p className="text-xs text-emerald-400 mb-4 font-mono">
+                Proxy bound 1:1: {deviceData.oauthProxy.proxyUrl}
+              </p>
+            )}
             <Button onClick={handleClose} fullWidth>
               Done
             </Button>

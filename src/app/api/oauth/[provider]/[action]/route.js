@@ -45,6 +45,71 @@ import {
 } from "@/lib/oauth/utils/server";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
 import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import { runWithProxyContext } from "open-sse/utils/proxyFetch.js";
+import { deleteProxyPool } from "@/lib/localDb";
+import {
+  pickLiveUnusedProxyForOAuth,
+  registerOAuthFlowProxy,
+  releaseOAuthFlowProxy,
+  resolveOAuthFlowProxy,
+  bindProxyPoolToOAuthConnection,
+} from "@/lib/network/autoHttpProxy";
+
+function isProxyTransportError(err) {
+  const msg = String(err?.message || err?.cause?.message || "").toLowerCase();
+  return (
+    msg.includes("[proxyfetch]") ||
+    msg.includes("proxy") ||
+    msg.includes("econnrefused") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("socket") ||
+    msg.includes("tunnel") ||
+    msg.includes("fetch failed") ||
+    msg.includes("abort")
+  );
+}
+
+/**
+ * Execute an OAuth upstream call through an automatically picked live unused proxy.
+ * If the picked unused proxy fails with a transport error, permanently deletes it
+ * and retries with the next live unused proxy (up to 2 retries), falling back to direct.
+ */
+async function runOAuthWithAutoProxy(fn, { reconnectConnectionId = null, existingSelection = null } = {}) {
+  const excludedPoolIds = [];
+  let selection = existingSelection || await pickLiveUnusedProxyForOAuth({ reconnectConnectionId });
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const result = await runWithProxyContext(selection?.proxyOptions || null, fn);
+      return { result, oauthProxy: selection };
+    } catch (err) {
+      if (!selection || !isProxyTransportError(err)) {
+        if (selection && !selection.reusedExisting) {
+          releaseOAuthFlowProxy(null, selection.poolId);
+        }
+        throw err;
+      }
+      // Proxy transport error -> delete dead unused proxy and try next
+      if (!selection.reusedExisting) {
+        releaseOAuthFlowProxy(null, selection.poolId);
+        excludedPoolIds.push(selection.poolId);
+        await deleteProxyPool(selection.poolId).catch(() => {});
+        console.warn(`[OAuthProxy] Proxy ${selection.proxyUrl} failed during OAuth (${err?.message || err}); deleted & retrying next`);
+        selection = await pickLiveUnusedProxyForOAuth({
+          reconnectConnectionId,
+          excludePoolIds: excludedPoolIds,
+        });
+      } else {
+        // Reused existing proxy failed -> fall back to direct once
+        selection = null;
+      }
+    }
+  }
+
+  const result = await fn();
+  return { result, oauthProxy: null };
+}
 
 async function completeXaiManualCode(code, state) {
   const session = state ? getXaiSessionStatus(state) : null;
@@ -296,11 +361,18 @@ export async function GET(request, { params }) {
         "opencode-zen",
       ];
       let deviceData;
-      if (noPkceDeviceProviders.includes(provider)) {
-        deviceData = await requestDeviceCode(provider, undefined, deviceOptions);
-      } else {
-        // Qwen and other PKCE providers
-        deviceData = await requestDeviceCode(provider, authData.codeChallenge, deviceOptions);
+      const reconnectConnectionId = searchParams.get("reconnect_connection_id") || null;
+      const { result: fetchedDeviceData, oauthProxy } = await runOAuthWithAutoProxy(
+        () => (noPkceDeviceProviders.includes(provider)
+          ? requestDeviceCode(provider, undefined, deviceOptions)
+          : requestDeviceCode(provider, authData.codeChallenge, deviceOptions)),
+        { reconnectConnectionId }
+      );
+      deviceData = fetchedDeviceData;
+
+      const deviceCodeKey = deviceData?.device_code || deviceData?.deviceCode;
+      if (oauthProxy && deviceCodeKey) {
+        registerOAuthFlowProxy(`device:${provider}:${deviceCodeKey}`, oauthProxy);
       }
 
       return NextResponse.json({
@@ -308,6 +380,14 @@ export async function GET(request, { params }) {
         // Prefer the verifier the provider's requestDeviceCode generated for
         // itself (qoder rolls its own PKCE pair); fall back to the generic one.
         codeVerifier: deviceData.codeVerifier || authData.codeVerifier,
+        oauthProxy: oauthProxy
+          ? {
+              poolId: oauthProxy.poolId,
+              proxyUrl: oauthProxy.proxyUrl,
+              elapsedMs: oauthProxy.elapsedMs,
+              reusedExisting: oauthProxy.reusedExisting,
+            }
+          : null,
       });
     }
 
@@ -546,10 +626,13 @@ export async function POST(request, { params }) {
       // Exchange code for tokens (meta carries provider-specific params, e.g. gitlab clientId/baseUrl).
       // systemId (Zed) is merged into meta so the login attempt's own id is
       // used instead of a freshly prepared one. Ignored by other providers.
-      const tokenData = await exchangeTokens(provider, code, redirectUri, codeVerifier, state, {
-        ...(meta || {}),
-        ...(systemId ? { systemId } : {}),
-      });
+      const { result: tokenData, oauthProxy } = await runOAuthWithAutoProxy(
+        () => exchangeTokens(provider, code, redirectUri, codeVerifier, state, {
+          ...(meta || {}),
+          ...(systemId ? { systemId } : {}),
+        }),
+        { reconnectConnectionId }
+      );
 
       // Save to database
       const connection = await saveOAuthConnection(provider, {
@@ -562,6 +645,8 @@ export async function POST(request, { params }) {
         testStatus: "active",
       }, reconnectConnectionId);
 
+      const bindResult = await bindProxyPoolToOAuthConnection(connection, oauthProxy);
+
       return NextResponse.json({ 
         success: true, 
         connection: {
@@ -569,41 +654,46 @@ export async function POST(request, { params }) {
           provider: connection.provider,
           email: connection.email,
           displayName: connection.displayName,
+          proxyUrl: bindResult?.bound ? bindResult.proxyUrl : null,
         }
       });
     }
 
     if (action === "poll") {
-      const { deviceCode, codeVerifier, extraData, reconnectConnectionId } = body;
+      const { deviceCode, codeVerifier, extraData, reconnectConnectionId, proxyPoolId } = body;
 
       if (!deviceCode) {
         return NextResponse.json({ error: "Missing device code" }, { status: 400 });
       }
 
+      const flowKey = `device:${provider}:${deviceCode}`;
+      let oauthProxy = await resolveOAuthFlowProxy(flowKey, proxyPoolId || null);
+      if (!oauthProxy && reconnectConnectionId) {
+        oauthProxy = await pickLiveUnusedProxyForOAuth({ reconnectConnectionId });
+      }
+
       // Providers that don't use PKCE for device code
       const noPkceProviders = ["github", "kimi", "kimi-coding", "kilocode", "codebuddy-cn", "codebuddy-intl", "glm", "nous", "opencode-go", "opencode-zen"];
-      let result;
-      if (noPkceProviders.includes(provider)) {
-        // kimi needs extraData._kimiDeviceId for stable X-Msh-Device-Id (CLIProxyAPI parity)
-        result = await pollForToken(provider, deviceCode, null, extraData);
-      } else if (provider === "kiro") {
-        // Kiro needs extraData (clientId, clientSecret) from device code response
-        result = await pollForToken(provider, deviceCode, null, extraData);
-      } else if (provider === "qoder" || provider === "qoder-cn") {
-        // Qoder needs both the PKCE verifier (codeVerifier) and the machineId
-        // captured at device-code time (extraData._qoderMachineId) so
-        // mapTokens can persist it for COSY signing.
-        if (!codeVerifier) {
-          return NextResponse.json({ error: "Missing code verifier" }, { status: 400 });
-        }
-        result = await pollForToken(provider, deviceCode, codeVerifier, extraData);
-      } else {
-        // Qwen and other PKCE providers
-        if (!codeVerifier) {
-          return NextResponse.json({ error: "Missing code verifier" }, { status: 400 });
-        }
-        result = await pollForToken(provider, deviceCode, codeVerifier);
+      if (!noPkceProviders.includes(provider) && provider !== "kiro" && !codeVerifier) {
+        return NextResponse.json({ error: "Missing code verifier" }, { status: 400 });
       }
+
+      const executePoll = () => {
+        if (noPkceProviders.includes(provider)) {
+          // kimi needs extraData._kimiDeviceId for stable X-Msh-Device-Id (CLIProxyAPI parity)
+          return pollForToken(provider, deviceCode, null, extraData);
+        }
+        if (provider === "kiro") {
+          // Kiro needs extraData (clientId, clientSecret) from device code response
+          return pollForToken(provider, deviceCode, null, extraData);
+        }
+        if (provider === "qoder" || provider === "qoder-cn") {
+          return pollForToken(provider, deviceCode, codeVerifier, extraData);
+        }
+        return pollForToken(provider, deviceCode, codeVerifier);
+      };
+
+      const result = await runWithProxyContext(oauthProxy?.proxyOptions || null, executePoll);
 
       if (result.success) {
         // Save to database (legacy kimi-coding OAuth → dual-auth kimi)
@@ -618,17 +708,23 @@ export async function POST(request, { params }) {
           testStatus: "active",
         }, reconnectConnectionId);
 
+        const bindResult = await bindProxyPoolToOAuthConnection(connection, oauthProxy, flowKey);
+
         return NextResponse.json({ 
           success: true, 
           connection: {
             id: connection.id,
             provider: connection.provider,
+            proxyUrl: bindResult?.bound ? bindResult.proxyUrl : null,
           }
         });
       }
 
       // Still pending or error - don't create connection for pending states
       const isPending = result.pending || result.error === "authorization_pending" || result.error === "slow_down";
+      if (!isPending && (result.error === "expired_token" || result.error === "access_denied" || result.fatal)) {
+        releaseOAuthFlowProxy(flowKey, oauthProxy?.poolId || null);
+      }
 
       return NextResponse.json({
         success: false,

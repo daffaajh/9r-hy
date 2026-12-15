@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { KiroService } from "@/lib/oauth/services/kiro";
 import { createProviderConnection } from "@/models";
+import { runWithProxyContext } from "open-sse/utils/proxyFetch.js";
+import {
+  pickLiveUnusedProxyForOAuth,
+  bindProxyPoolToOAuthConnection,
+  releaseOAuthFlowProxy,
+} from "@/lib/network/autoHttpProxy";
 
 /**
  * POST /api/oauth/kiro/social-exchange
@@ -8,6 +14,7 @@ import { createProviderConnection } from "@/models";
  * Callback URL will be in format: kiro://kiro.kiroAgent/authenticate-success?code=XXX&state=YYY
  */
 export async function POST(request) {
+  let oauthProxy = null;
   try {
     const { code, codeVerifier, provider } = await request.json();
 
@@ -26,11 +33,11 @@ export async function POST(request) {
     }
 
     const kiroService = new KiroService();
+    oauthProxy = await pickLiveUnusedProxyForOAuth();
 
-    // Exchange code for tokens (redirect_uri handled internally)
-    const tokenData = await kiroService.exchangeSocialCode(
-      code,
-      codeVerifier
+    // Exchange code for tokens (redirect_uri handled internally) via auto-picked unused proxy
+    const tokenData = await runWithProxyContext(oauthProxy?.proxyOptions || null, () =>
+      kiroService.exchangeSocialCode(code, codeVerifier)
     );
 
     // Extract email from JWT if available
@@ -52,15 +59,22 @@ export async function POST(request) {
       testStatus: "active",
     });
 
+    const bindResult = await bindProxyPoolToOAuthConnection(connection, oauthProxy);
+    oauthProxy = null;
+
     return NextResponse.json({
       success: true,
       connection: {
         id: connection.id,
         provider: connection.provider,
         email: connection.email,
+        proxyUrl: bindResult?.bound ? bindResult.proxyUrl : null,
       },
     });
   } catch (error) {
+    if (oauthProxy?.poolId) {
+      releaseOAuthFlowProxy(null, oauthProxy.poolId);
+    }
     console.log("Kiro social exchange error:", error);
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
