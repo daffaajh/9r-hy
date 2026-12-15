@@ -374,6 +374,9 @@ export async function GET(request, { params }) {
       if (oauthProxy && deviceCodeKey) {
         registerOAuthFlowProxy(`device:${provider}:${deviceCodeKey}`, oauthProxy);
       }
+      console.log(
+        `[OAuthProxy] ${provider} device-code routed via ${oauthProxy ? `${oauthProxy.proxyUrl}${oauthProxy.countryCode ? ` (${oauthProxy.countryCode})` : ""}` : "DIRECT (no unused proxy)"}`
+      );
 
       return NextResponse.json({
         ...deviceData,
@@ -712,6 +715,9 @@ export async function POST(request, { params }) {
         }, reconnectConnectionId);
 
         const bindResult = await bindProxyPoolToOAuthConnection(connection, oauthProxy, flowKey);
+        console.log(
+          `[OAuthProxy] ${provider} poll connected via ${oauthProxy ? oauthProxy.proxyUrl : "DIRECT"} (bound=${!!bindResult?.bound})`
+        );
 
         return NextResponse.json({ 
           success: true, 

@@ -481,7 +481,20 @@ async function createBypassRequest(parsedUrl, realIP, options) {
   });
 }
 
-const proxyContextStorage = new AsyncLocalStorage();
+// Process-wide singleton AsyncLocalStorage so Next.js / Webpack route chunks
+// all share the exact same proxy context store instead of silently leaking direct IP.
+const PROXY_CONTEXT_STORAGE_KEY = Symbol.for("9router.proxyContextStorage");
+const PATCHED_FETCH_MARKER = Symbol.for("9router.patchedFetch");
+const proxyContextStorage =
+  globalThis[PROXY_CONTEXT_STORAGE_KEY] ||
+  (globalThis[PROXY_CONTEXT_STORAGE_KEY] = new AsyncLocalStorage());
+
+function ensureGlobalFetchPatched() {
+  if (!globalThis.fetch?.[PATCHED_FETCH_MARKER]) {
+    patchedFetch[PATCHED_FETCH_MARKER] = true;
+    globalThis.fetch = patchedFetch;
+  }
+}
 
 /**
  * Run an async function with connection-scoped proxy options bound to AsyncLocalStorage,
@@ -489,6 +502,7 @@ const proxyContextStorage = new AsyncLocalStorage();
  */
 export function runWithProxyContext(proxyOptions, fn) {
   if (!proxyOptions) return fn();
+  ensureGlobalFetchPatched();
   return proxyContextStorage.run(proxyOptions, fn);
 }
 
@@ -609,9 +623,7 @@ async function patchedFetch(url, options = {}) {
   return proxyAwareFetch(url, options, null);
 }
 
-// Idempotency guard — only patch once to avoid wrapping multiple times
-if (globalThis.fetch !== patchedFetch) {
-  globalThis.fetch = patchedFetch;
-}
+// Idempotency guard — only patch once (and re-patch if Next.js runtime overwrote globalThis.fetch)
+ensureGlobalFetchPatched();
 
 export default patchedFetch;
