@@ -100,6 +100,131 @@ const PRIORITY_PROXY_SOURCES = [
     type: "text",
     url: "https://raw.githubusercontent.com/aslisk/proxyhttps/main/https.txt",
   },
+  // Additional reliable sources for 500-1000 proxies
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/https/data.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/mmpx12/proxy-list/main/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/mmpx12/proxy-list/main/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/rdavydov/proxy-list/main/proxies/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/rdavydov/proxy-list/main/proxies/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/B4RC0DE-TM/proxy-list/main/HTTP.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/B4RC0DE-TM/proxy-list/main/HTTPS.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://api.openproxylist.xyz/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://api.openproxylist.xyz/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/officialputuid/KangProxy/KangProxy/http/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/officialputuid/KangProxy/KangProxy/https/https.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/Yemris/Htaccess-Proxy-List/master/list.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/http_proxies.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/ALIILAPRO/Proxy/main/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/im-razvan/proxy_list/main/http.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/saisuiu/Lionkings-Http-Proxys-Proxies/main/free.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/almroot/proxylist/master/list.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/hendrikbgr/Free-Proxy-Repo/master/proxy_list.txt",
+  },
+  {
+    type: "text",
+    url: "https://raw.githubusercontent.com/andigwandi/free-proxy/main/proxy_list.txt",
+  },
 ];
 
 const FALLBACK_PROXY_SOURCES = [
@@ -576,7 +701,7 @@ export async function runAutoHttpProxyCycle({
             boundConnectionId: null,
             boundConnectionLabel: null,
           });
-          newlyCreated.push(created);
+          if (created) newlyCreated.push(created);
         }
       }
 
@@ -703,7 +828,7 @@ export async function farmProxies({ targetCount = 8, maxCandidates = 100, onlySo
           boundConnectionId: null,
           boundConnectionLabel: null,
         });
-        created.push(pool);
+        if (pool) created.push(pool);
       }
 
       const result = {
@@ -1668,5 +1793,386 @@ export async function bindProxyPoolToOAuthConnection(connection, selection, flow
   } catch (err) {
     console.warn(`[OAuthProxy] Failed to bind ${poolId} -> ${connection.id}:`, err?.message || err);
     return { bound: false, error: err?.message || String(err) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Auto Farm Scheduler with Revalidation
+// ---------------------------------------------------------------------------
+
+const AUTO_FARM_DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+
+function defaultAutoFarmState() {
+  return {
+    running: false,
+    phase: "idle",
+    startedAt: null,
+    finishedAt: null,
+    totalProxies: 0,
+    validProxies: 0,
+    deadProxies: 0,
+    farmedProxies: 0,
+    targetProxies: 0,
+    elapsedSeconds: 0,
+    lastResult: null,
+    error: null,
+  };
+}
+
+export function getAutoFarmProgress() {
+  if (!globalThis._autoFarmState) {
+    globalThis._autoFarmState = defaultAutoFarmState();
+  }
+  const cur = globalThis._autoFarmState;
+  if (cur.running && cur.startedAt) {
+    return {
+      ...cur,
+      elapsedSeconds: Math.max(0, Math.round((Date.now() - cur.startedAt) / 1000)),
+    };
+  }
+  return { ...cur };
+}
+
+function updateAutoFarmState(patch) {
+  const cur = getAutoFarmProgress();
+  const next = { ...cur, ...patch };
+  if (next.startedAt) {
+    next.elapsedSeconds = Math.max(0, Math.round((Date.now() - next.startedAt) / 1000));
+  }
+  globalThis._autoFarmState = next;
+  return next;
+}
+
+/**
+ * Test a single proxy for revalidation
+ */
+async function testProxyForRevalidation(proxyUrl, timeoutMs = 5000) {
+  return await testProxyUrl({
+    proxyUrl,
+    testUrl: FARM_TEST_URL,
+    method: FARM_TEST_METHOD,
+    timeoutMs,
+  }).catch((err) => ({ ok: false, error: err?.message || "test failed" }));
+}
+
+/**
+ * Revalidate existing proxies and farm new ones to reach target count
+ * 
+ * Flow:
+ * 1. Get all existing HTTP proxies
+ * 2. Test each proxy (concurrently with batch)
+ * 3. Mark/delete dead proxies
+ * 4. Calculate how many new proxies needed
+ * 5. Farm new proxies to reach target
+ * 6. Validate new proxies
+ * 7. Save valid ones
+ */
+export async function revalidateAndFarm() {
+  // Prevent concurrent runs
+  if (globalThis._autoFarmInFlight) {
+    return globalThis._autoFarmInFlight;
+  }
+
+  const task = (async () => {
+    try {
+      const settings = await getSettings();
+      const maxProxies = Math.max(100, Math.min(2000, Number(settings?.autoFarmMaxProxies) || 500));
+
+      updateAutoFarmState({
+        running: true,
+        phase: "preparing",
+        startedAt: Date.now(),
+        finishedAt: null,
+        totalProxies: 0,
+        validProxies: 0,
+        deadProxies: 0,
+        farmedProxies: 0,
+        targetProxies: maxProxies,
+        lastResult: null,
+        error: null,
+      });
+
+      // Step 1: Get all existing HTTP proxy pools
+      const allPools = await getProxyPools().catch(() => []);
+      const httpProxies = allPools.filter(
+        (p) => p.type === "http" && p.proxyUrl && p.isActive !== false
+      );
+
+      updateAutoFarmState({
+        phase: "revalidating",
+        totalProxies: httpProxies.length,
+      });
+
+      console.log(`[AutoFarm] Starting revalidation of ${httpProxies.length} existing HTTP proxies`);
+
+      // Step 2: Test all existing proxies in batches
+      const REVALIDATE_BATCH_SIZE = 15;
+      const REVALIDATE_TIMEOUT_MS = 5000;
+      let validCount = 0;
+      let deadCount = 0;
+      const deadPoolIds = [];
+
+      for (let i = 0; i < httpProxies.length; i += REVALIDATE_BATCH_SIZE) {
+        const batch = httpProxies.slice(i, i + REVALIDATE_BATCH_SIZE);
+        
+        const results = await Promise.all(
+          batch.map(async (proxy) => {
+            const result = await testProxyForRevalidation(proxy.proxyUrl, REVALIDATE_TIMEOUT_MS);
+            return { proxy, result };
+          })
+        );
+
+        for (const { proxy, result } of results) {
+          if (result?.ok) {
+            validCount++;
+            // Update proxy with fresh test status
+            await updateProxyPool(proxy.id, {
+              testStatus: "active",
+              isActive: true,
+              elapsedMs: result.elapsedMs || proxy.elapsedMs || 0,
+              lastTestedAt: new Date().toISOString(),
+              lastError: null,
+            }).catch(() => {});
+          } else {
+            deadCount++;
+            deadPoolIds.push(proxy.id);
+            // Mark as dead (don't delete yet, will delete in batch)
+            await updateProxyPool(proxy.id, {
+              testStatus: "error",
+              isActive: false,
+              lastTestedAt: new Date().toISOString(),
+              lastError: result?.error || "Revalidation failed",
+            }).catch(() => {});
+          }
+        }
+
+        updateAutoFarmState({
+          validProxies: validCount,
+          deadProxies: deadCount,
+        });
+      }
+
+      console.log(`[AutoFarm] Revalidation complete: ${validCount} valid, ${deadCount} dead`);
+
+      // Step 3: Delete dead proxies that are not bound to any connection
+      const allConnections = await getProviderConnections().catch(() => []);
+      const boundPoolIds = new Set(
+        allConnections
+          .map((c) => c?.providerSpecificData?.proxyPoolId)
+          .filter(Boolean)
+      );
+
+      let deletedDeadCount = 0;
+      for (const poolId of deadPoolIds) {
+        // Don't delete if it's bound to a connection (might need replacement first)
+        if (!boundPoolIds.has(poolId)) {
+          await deleteProxyPool(poolId).catch(() => {});
+          deletedDeadCount++;
+        }
+      }
+
+      console.log(`[AutoFarm] Deleted ${deletedDeadCount} unbound dead proxies`);
+
+      // Step 4: Calculate how many new proxies we need
+      const currentValidCount = validCount;
+      const deficit = Math.max(0, maxProxies - currentValidCount);
+
+      let farmedCount = 0;
+
+      if (deficit > 0) {
+        updateAutoFarmState({
+          phase: "farming",
+          targetProxies: maxProxies,
+        });
+
+        console.log(`[AutoFarm] Farming ${deficit} new proxies to reach target of ${maxProxies}`);
+
+        // Step 5: Farm new proxies in batches
+        const FARM_BATCH_SIZE = 50;
+        const MAX_CANDIDATES_MULTIPLIER = 8;
+        const excludeUrls = new Set(
+          httpProxies
+            .filter((p) => !deadPoolIds.includes(p.id))
+            .map((p) => String(p.proxyUrl || "").trim().toLowerCase())
+        );
+
+        let remainingToFarm = deficit;
+        let farmAttempts = 0;
+        const MAX_FARM_ATTEMPTS = Math.ceil(deficit / 10) + 3; // Max attempts based on deficit
+
+        while (remainingToFarm > 0 && farmAttempts < MAX_FARM_ATTEMPTS) {
+          farmAttempts++;
+          const batchSize = Math.min(FARM_BATCH_SIZE, remainingToFarm);
+
+          updateAutoFarmState({
+            phase: `farming-batch-${farmAttempts}`,
+          });
+
+          try {
+            const found = await findActiveHttpProxies({
+              limit: batchSize,
+              maxCandidates: batchSize * MAX_CANDIDATES_MULTIPLIER,
+              excludeUrls,
+            });
+
+            if (found.active && found.active.length > 0) {
+              const now = new Date().toISOString();
+              for (const item of found.active) {
+                const created = await createProxyPool({
+                  name: `${AUTO_PROXY_PREFIX}${item.hostPort}`,
+                  proxyUrl: item.proxyUrl,
+                  noProxy: "",
+                  isActive: true,
+                  strictProxy: true,
+                  type: "http",
+                  testStatus: "active",
+                  lastTestedAt: now,
+                  elapsedMs: item.elapsedMs || 0,
+                  usageState: "unused",
+                  boundConnectionId: null,
+                  boundConnectionLabel: null,
+                });
+                
+                excludeUrls.add(item.proxyUrl.toLowerCase());
+                farmedCount++;
+                remainingToFarm--;
+                
+                updateAutoFarmState({
+                  farmedProxies: farmedCount,
+                });
+              }
+
+              console.log(`[AutoFarm] Batch ${farmAttempts}: farmed ${found.active.length} proxies, ${remainingToFarm} more needed`);
+            } else {
+              console.log(`[AutoFarm] Batch ${farmAttempts}: no valid proxies found, waiting before retry`);
+              // Wait a bit before retrying
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+            }
+          } catch (farmErr) {
+            console.warn(`[AutoFarm] Batch ${farmAttempts} failed:`, farmErr?.message || farmErr);
+            // Wait before retrying
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+          }
+        }
+      }
+
+      // Step 6: Update last run time and schedule next run
+      const now = new Date();
+      const intervalHours = Math.max(1, Math.min(24, Number(settings?.autoFarmIntervalHours) || 1));
+      const nextRunAt = new Date(now.getTime() + intervalHours * 60 * 60 * 1000);
+
+      await updateSettings({
+        autoFarmLastRunAt: now.toISOString(),
+        autoFarmNextRunAt: nextRunAt.toISOString(),
+      });
+
+      const result = {
+        ok: true,
+        totalProxies: httpProxies.length,
+        validProxies: validCount,
+        deadProxies: deadCount,
+        deletedProxies: deletedDeadCount,
+        farmedProxies: farmedCount,
+        finalCount: validCount + farmedCount,
+        targetProxies: maxProxies,
+        nextRunAt: nextRunAt.toISOString(),
+      };
+
+      updateAutoFarmState({
+        running: false,
+        phase: "done",
+        finishedAt: Date.now(),
+        lastResult: result,
+      });
+
+      console.log(`[AutoFarm] Complete: ${validCount} valid + ${farmedCount} farmed = ${validCount + farmedCount} total proxies`);
+      return result;
+
+    } catch (err) {
+      const errorResult = {
+        ok: false,
+        error: err?.message || "Auto farm failed",
+      };
+
+      updateAutoFarmState({
+        running: false,
+        phase: "error",
+        finishedAt: Date.now(),
+        error: err?.message || "Auto farm failed",
+        lastResult: errorResult,
+      });
+
+      console.error("[AutoFarm] Error:", err?.message || err);
+      throw err;
+    }
+  })();
+
+  globalThis._autoFarmInFlight = task;
+  try {
+    return await task;
+  } finally {
+    globalThis._autoFarmInFlight = null;
+  }
+}
+
+/**
+ * Start the auto farm scheduler
+ * Runs every X hours based on settings (default 1 hour)
+ */
+export function startAutoFarmScheduler() {
+  if (globalThis._autoFarmTimer) {
+    // Already running, clear existing timer
+    clearInterval(globalThis._autoFarmTimer);
+  }
+
+  const tick = async () => {
+    try {
+      const settings = await getSettings();
+      
+      // Check if auto farm is enabled
+      if (!settings?.autoFarmEnabled) {
+        return;
+      }
+
+      // Check if already running
+      if (getAutoFarmProgress().running) {
+        console.log("[AutoFarm] Already running, skipping this tick");
+        return;
+      }
+
+      // Check if we're due for a run
+      const lastRunMs = settings.autoFarmLastRunAt ? Date.parse(settings.autoFarmLastRunAt) : 0;
+      const intervalMs = Math.max(1, Number(settings?.autoFarmIntervalHours) || 1) * 60 * 60 * 1000;
+      const dueForRun = !Number.isFinite(lastRunMs) || lastRunMs <= 0 || (Date.now() - lastRunMs >= intervalMs);
+
+      if (dueForRun) {
+        console.log("[AutoFarm] Starting scheduled auto farm cycle");
+        await revalidateAndFarm();
+      }
+    } catch (err) {
+      console.warn("[AutoFarm] Scheduler tick failed:", err?.message || err);
+    }
+  };
+
+  // Stagger initial check 60s after boot
+  const bootTimer = setTimeout(tick, 60 * 1000);
+  if (bootTimer.unref) bootTimer.unref();
+
+  // Run every 5 minutes to check if it's time for a farm cycle
+  const CHECK_INTERVAL_MS = 5 * 60 * 1000;
+  globalThis._autoFarmTimer = setInterval(tick, CHECK_INTERVAL_MS);
+  if (globalThis._autoFarmTimer.unref) globalThis._autoFarmTimer.unref();
+
+  console.log("[AutoFarm] Scheduler started");
+}
+
+/**
+ * Stop the auto farm scheduler
+ */
+export function stopAutoFarmScheduler() {
+  if (globalThis._autoFarmTimer) {
+    clearInterval(globalThis._autoFarmTimer);
+    globalThis._autoFarmTimer = null;
+    console.log("[AutoFarm] Scheduler stopped");
   }
 }

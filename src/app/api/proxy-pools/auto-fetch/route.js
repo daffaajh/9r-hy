@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getProviderConnections, getSettings, updateSettings } from "@/lib/localDb";
+import { getProviderConnections, getSettings, updateSettings, getProxyPools, updateProxyPool, deleteProxyPool } from "@/lib/localDb";
 import {
   applyActiveProxiesOneToOne,
   BUILTIN_SOURCE_COUNT,
@@ -9,6 +9,9 @@ import {
   moveProxiesToConnections,
   runAutoHttpProxyCycle,
   unbindProxiesFromConnections,
+  startAutoFarmScheduler,
+  getAutoFarmProgress,
+  revalidateAndFarm,
 } from "@/lib/network/autoHttpProxy";
 
 export const dynamic = "force-dynamic";
@@ -47,6 +50,12 @@ export async function GET() {
       connections: activeConns,
       farm: getFarmProgress(),
       applyProgress: getApplyGreenProgress(),
+      autoFarm: getAutoFarmProgress(),
+      autoFarmEnabled: Boolean(settings?.autoFarmEnabled),
+      autoFarmIntervalHours: Number(settings?.autoFarmIntervalHours) || 1,
+      autoFarmMaxProxies: Number(settings?.autoFarmMaxProxies) || 500,
+      autoFarmLastRunAt: settings?.autoFarmLastRunAt || null,
+      autoFarmNextRunAt: settings?.autoFarmNextRunAt || null,
     });
   } catch (error) {
     console.log("Error reading auto HTTP proxy settings:", error);
@@ -165,6 +174,62 @@ export async function POST(request) {
       const next = existing.filter((s) => (id ? s.id !== id : s.url !== url));
       await updateSettings({ customProxySources: next });
       return NextResponse.json({ ok: true, customSources: next });
+    }
+
+    // Auto Farm toggle and configuration
+    if (body?.action === "auto-farm-toggle") {
+      const enabled = Boolean(body.enabled);
+      const intervalHours = Math.max(1, Math.min(24, Number(body?.intervalHours) || 1));
+      const maxProxies = Math.max(100, Math.min(2000, Number(body?.maxProxies) || 500));
+
+      await updateSettings({
+        autoFarmEnabled: enabled,
+        autoFarmIntervalHours: intervalHours,
+        autoFarmMaxProxies: maxProxies,
+      });
+
+      if (enabled) {
+        startAutoFarmScheduler();
+        // Run immediately if not already running
+        if (!getAutoFarmProgress().running) {
+          void revalidateAndFarm().catch((err) =>
+            console.warn("[AutoFarm] Initial farm failed:", err?.message || err)
+          );
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        enabled,
+        intervalHours,
+        maxProxies,
+        autoFarm: getAutoFarmProgress(),
+      });
+    }
+
+    // Manual trigger for auto farm cycle
+    if (body?.action === "auto-farm-run") {
+      if (getAutoFarmProgress().running) {
+        return NextResponse.json({ ok: false, error: "Auto farm already running", autoFarm: getAutoFarmProgress() });
+      }
+      void revalidateAndFarm().catch((err) =>
+        console.warn("[AutoFarm] Manual farm failed:", err?.message || err)
+      );
+      return NextResponse.json({ ok: true, started: true, autoFarm: getAutoFarmProgress() });
+    }
+
+    // Get auto farm status
+    if (body?.action === "auto-farm-status") {
+      const settings = await getSettings();
+      return NextResponse.json({
+        ok: true,
+        autoFarm: getAutoFarmProgress(),
+        autoFarmEnabled: Boolean(settings?.autoFarmEnabled),
+        autoFarmIntervalHours: Number(settings?.autoFarmIntervalHours) || 1,
+        autoFarmMaxProxies: Number(settings?.autoFarmMaxProxies) || 500,
+        autoFarmLastRunAt: settings?.autoFarmLastRunAt || null,
+        autoFarmNextRunAt: settings?.autoFarmNextRunAt || null,
+      });
     }
 
     if (!getFarmProgress().running) {

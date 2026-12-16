@@ -29,8 +29,17 @@ export default function PlaygroundPage() {
   const [resA, setResA] = useState(EMPTY_RESULT);
   const [resB, setResB] = useState(EMPTY_RESULT);
   const controllersRef = useRef([]);
+  const defaultApiKeyRef = useRef(null);
 
   useEffect(() => {
+    // Fetch default API key for playground auth (silent, background)
+    fetch("/api/keys/default", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.key) defaultApiKeyRef.current = data.key;
+      })
+      .catch(() => {});
+
     fetch("/v1/models", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : { data: [] }))
       .then((data) => {
@@ -68,9 +77,14 @@ export default function PlaygroundPage() {
       if (systemPrompt.trim()) messages.push({ role: "system", content: systemPrompt.trim() });
       messages.push({ role: "user", content: prompt.trim() });
 
+      const headers = { "Content-Type": "application/json" };
+      if (defaultApiKeyRef.current) {
+        headers["Authorization"] = `Bearer ${defaultApiKeyRef.current}`;
+      }
+
       const res = await fetch("/v1/chat/completions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         signal: controller.signal,
         body: JSON.stringify({
           model: targetModel,

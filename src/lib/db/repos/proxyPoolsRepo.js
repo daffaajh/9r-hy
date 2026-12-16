@@ -77,8 +77,19 @@ export async function createProxyPool(data) {
     createdAt: now,
     updatedAt: now,
   };
-  upsert(db, pool);
-  return pool;
+  try {
+    upsert(db, pool);
+    // Verify the insert succeeded by reading back
+    const saved = db.get(`SELECT id FROM proxyPools WHERE id = ?`, [pool.id]);
+    if (!saved) {
+      console.error("[createProxyPool] Failed to save proxy pool - insert did not persist:", pool.id);
+      return null;
+    }
+    return pool;
+  } catch (err) {
+    console.error("[createProxyPool] Database error:", err?.message || err);
+    return null;
+  }
 }
 
 export async function updateProxyPool(id, data) {

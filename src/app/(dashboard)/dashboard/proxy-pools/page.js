@@ -41,6 +41,7 @@ export default function ProxyPoolsPage() {
   const [editingProxyPool, setEditingProxyPool] = useState(null);
   const [formData, setFormData] = useState(normalizeFormData());
   const [batchImportText, setBatchImportText] = useState("");
+  const [batchImportProgress, setBatchImportProgress] = useState(null); // { current, total, status: 'idle'|'reading'|'parsing'|'importing'|'done' }
   const [vercelForm, setVercelForm] = useState({ vercelToken: "", projectName: "vercel-relay" });
   const [cloudflareForm, setCloudflareForm] = useState({ accountId: "", apiToken: "", projectName: "cloudflare-relay" });
   const [denoForm, setDenoForm] = useState({ denoToken: "", orgDomain: "", projectName: "" });
@@ -467,6 +468,7 @@ export default function ProxyPoolsPage() {
 
   const openBatchImportModal = () => {
     setBatchImportText("");
+    setBatchImportProgress(null);
     setShowBatchImportModal(true);
   };
 
@@ -619,6 +621,7 @@ export default function ProxyPoolsPage() {
     const trimmed = line.trim();
     if (!trimmed) return null;
 
+    // Format: protocol://user:pass@host:port
     if (trimmed.includes("://")) {
       const parsed = new URL(trimmed);
       const hostLabel = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
@@ -628,7 +631,21 @@ export default function ProxyPoolsPage() {
       };
     }
 
+    // Format: ip:port (HTTP proxy tanpa auth)
     const parts = trimmed.split(":");
+    if (parts.length === 2) {
+      const [host, port] = parts;
+      if (!host || !port || isNaN(Number(port))) {
+        throw new Error("Invalid host:port format");
+      }
+      const proxyUrl = `http://${host}:${port}`;
+      return {
+        proxyUrl,
+        name: `Imported ${host}:${port}`,
+      };
+    }
+
+    // Format: ip:port:username:password (HTTP proxy dengan auth)
     if (parts.length === 4) {
       const [host, port, username, password] = parts;
       if (!host || !port || !username || !password) {
@@ -636,14 +653,172 @@ export default function ProxyPoolsPage() {
       }
 
       const proxyUrl = `http://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${host}:${port}`;
-      const parsed = new URL(proxyUrl);
       return {
-        proxyUrl: parsed.toString(),
+        proxyUrl,
         name: `Imported ${host}:${port}`,
       };
     }
 
     throw new Error("Unsupported format");
+  };
+
+  // Handle file upload for batch import
+  const handleFileUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    // Reset file input so same file can be selected again
+    event.target.value = "";
+
+    setBatchImportProgress({ current: 0, total: 0, status: "reading", created: 0, skipped: 0, failed: 0 });
+
+    try {
+      // Read file content
+      const text = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => resolve(e.target?.result);
+        reader.onerror = () => reject(new Error("Failed to read file"));
+        reader.readAsText(file);
+      });
+
+      const lines = String(text)
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+
+      if (lines.length === 0) {
+        setBatchImportProgress(null);
+        notify.warning("File kosong atau tidak ada proxy yang valid.");
+        return;
+      }
+
+      // Parse all lines
+      setBatchImportProgress((prev) => ({ ...prev, status: "parsing", total: lines.length }));
+      
+      const parsedEntries = [];
+      const invalidLines = [];
+
+      lines.forEach((line, index) => {
+        try {
+          const parsed = parseProxyLine(line);
+          if (parsed) {
+            parsedEntries.push({
+              ...parsed,
+              lineNumber: index + 1,
+            });
+          }
+        } catch (error) {
+          invalidLines.push(`Line ${index + 1}: ${error.message}`);
+        }
+      });
+
+      if (invalidLines.length > 0 && parsedEntries.length === 0) {
+        setBatchImportProgress(null);
+        notify.error(`Semua baris tidak valid:\n${invalidLines.slice(0, 10).join("\n")}${invalidLines.length > 10 ? `\n...dan ${invalidLines.length - 10} lainnya` : ""}`);
+        return;
+      }
+
+      if (parsedEntries.length === 0) {
+        setBatchImportProgress(null);
+        notify.warning("Tidak ada proxy valid ditemukan di file.");
+        return;
+      }
+
+      // Start importing with progress
+      setBatchImportProgress((prev) => ({ 
+        ...prev, 
+        status: "importing", 
+        total: parsedEntries.length,
+        current: 0,
+        created: 0,
+        skipped: 0,
+        failed: 0
+      }));
+
+      const existingKeys = new Set(
+        proxyPools.map((pool) => `${(pool.proxyUrl || "").trim()}|||${(pool.noProxy || "").trim()}`)
+      );
+
+      let created = 0;
+      let skipped = 0;
+      let failed = 0;
+
+      for (let i = 0; i < parsedEntries.length; i++) {
+        const entry = parsedEntries[i];
+        const dedupeKey = `${entry.proxyUrl}|||`;
+        
+        // Update progress before processing
+        setBatchImportProgress((prev) => ({ 
+          ...prev, 
+          current: i,
+        }));
+
+        if (existingKeys.has(dedupeKey)) {
+          skipped += 1;
+          setBatchImportProgress((prev) => ({ ...prev, skipped }));
+          // Small delay to show progress
+          await new Promise((r) => setTimeout(r, 50));
+          continue;
+        }
+
+        try {
+          const res = await fetch("/api/proxy-pools", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: entry.name,
+              proxyUrl: entry.proxyUrl,
+              noProxy: "",
+              isActive: true,
+            }),
+          });
+
+          if (res.ok) {
+            created += 1;
+            existingKeys.add(dedupeKey);
+            setBatchImportProgress((prev) => ({ ...prev, created }));
+          } else {
+            failed += 1;
+            setBatchImportProgress((prev) => ({ ...prev, failed }));
+          }
+        } catch {
+          failed += 1;
+          setBatchImportProgress((prev) => ({ ...prev, failed }));
+        }
+
+        // Delay between requests to avoid spamming API
+        if (i < parsedEntries.length - 1) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+
+      // Final update
+      setBatchImportProgress((prev) => ({ 
+        ...prev, 
+        current: parsedEntries.length,
+        status: "done"
+      }));
+
+      await fetchProxyPools();
+      
+      // Show result summary
+      if (invalidLines.length > 0) {
+        notify.warning(`Import selesai dengan ${invalidLines.length} baris invalid: Created ${created}, Skipped ${skipped}, Failed ${failed}`);
+      } else {
+        notify.success(`Import selesai: Created ${created}, Skipped ${skipped}, Failed ${failed}`);
+      }
+
+      // Close modal after short delay
+      setTimeout(() => {
+        setShowBatchImportModal(false);
+        setBatchImportProgress(null);
+      }, 1000);
+
+    } catch (error) {
+      console.log("Error reading file:", error);
+      setBatchImportProgress(null);
+      notify.error("Gagal membaca file. Pastikan file .txt valid.");
+    }
   };
 
   const handleBatchImport = async () => {
@@ -657,6 +832,7 @@ export default function ProxyPoolsPage() {
       return;
     }
 
+    // Parse all lines first
     const parsedEntries = [];
     const invalidLines = [];
 
@@ -674,28 +850,49 @@ export default function ProxyPoolsPage() {
       }
     });
 
-    if (invalidLines.length > 0) {
+    if (invalidLines.length > 0 && parsedEntries.length === 0) {
       notify.error(`Invalid proxy format:\n${invalidLines.join("\n")}`);
       return;
     }
 
-    setImporting(true);
-    try {
-      const existingKeys = new Set(
-        proxyPools.map((pool) => `${(pool.proxyUrl || "").trim()}|||${(pool.noProxy || "").trim()}`)
-      );
+    if (parsedEntries.length === 0) {
+      notify.warning("No valid proxies found.");
+      return;
+    }
 
-      let created = 0;
-      let skipped = 0;
-      let failed = 0;
+    // Initialize progress
+    setBatchImportProgress({
+      current: 0,
+      total: parsedEntries.length,
+      status: "importing",
+      created: 0,
+      skipped: 0,
+      failed: 0
+    });
 
-      for (const entry of parsedEntries) {
-        const dedupeKey = `${entry.proxyUrl}|||`;
-        if (existingKeys.has(dedupeKey)) {
-          skipped += 1;
-          continue;
-        }
+    const existingKeys = new Set(
+      proxyPools.map((pool) => `${(pool.proxyUrl || "").trim()}|||${(pool.noProxy || "").trim()}`)
+    );
 
+    let created = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    for (let i = 0; i < parsedEntries.length; i++) {
+      const entry = parsedEntries[i];
+      const dedupeKey = `${entry.proxyUrl}|||`;
+
+      // Update progress
+      setBatchImportProgress((prev) => ({ ...prev, current: i }));
+
+      if (existingKeys.has(dedupeKey)) {
+        skipped += 1;
+        setBatchImportProgress((prev) => ({ ...prev, skipped }));
+        await new Promise((r) => setTimeout(r, 50));
+        continue;
+      }
+
+      try {
         const res = await fetch("/api/proxy-pools", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -710,20 +907,43 @@ export default function ProxyPoolsPage() {
         if (res.ok) {
           created += 1;
           existingKeys.add(dedupeKey);
+          setBatchImportProgress((prev) => ({ ...prev, created }));
         } else {
           failed += 1;
+          setBatchImportProgress((prev) => ({ ...prev, failed }));
         }
+      } catch {
+        failed += 1;
+        setBatchImportProgress((prev) => ({ ...prev, failed }));
       }
 
-      await fetchProxyPools();
-      setShowBatchImportModal(false);
-      notify.success(`Batch import completed: Created ${created}, Skipped ${skipped}, Failed ${failed}`);
-    } catch (error) {
-      console.log("Error batch importing proxies:", error);
-      notify.error("Batch import failed");
-    } finally {
-      setImporting(false);
+      // Delay between requests
+      if (i < parsedEntries.length - 1) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
     }
+
+    // Final update
+    setBatchImportProgress((prev) => ({
+      ...prev,
+      current: parsedEntries.length,
+      status: "done"
+    }));
+
+    await fetchProxyPools();
+
+    if (invalidLines.length > 0) {
+      notify.warning(`Import completed with ${invalidLines.length} invalid lines: Created ${created}, Skipped ${skipped}, Failed ${failed}`);
+    } else {
+      notify.success(`Batch import completed: Created ${created}, Skipped ${skipped}, Failed ${failed}`);
+    }
+
+    // Close modal after short delay
+    setTimeout(() => {
+      setShowBatchImportModal(false);
+      setBatchImportProgress(null);
+      setBatchImportText("");
+    }, 1000);
   };
 
   const handleFarmProxies = async () => {
@@ -1898,28 +2118,118 @@ export default function ProxyPoolsPage() {
       <Modal
         isOpen={showBatchImportModal}
         title="Batch Import Proxies"
-        onClose={closeBatchImportModal}
+        onClose={() => !batchImportProgress?.status?.match(/reading|parsing|importing/) && closeBatchImportModal()}
       >
         <div className="flex flex-col gap-4">
+          {/* File Upload Section */}
+          <div className="flex flex-col gap-2">
+            <label className="text-sm font-medium text-text-main">Upload File .txt</label>
+            <div className="flex items-center gap-2">
+              <input
+                type="file"
+                accept=".txt"
+                onChange={handleFileUpload}
+                disabled={batchImportProgress?.status?.match(/reading|parsing|importing/)}
+                className="block w-full text-sm text-text-muted file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-primary/10 file:text-primary hover:file:bg-primary/20 file:cursor-pointer file:transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+            </div>
+            <p className="text-xs text-text-muted">
+              Format: ip:port atau ip:port:username:password atau http://user:pass@host:port
+            </p>
+          </div>
+
+          {/* Divider */}
+          <div className="flex items-center gap-3">
+            <div className="flex-1 h-px bg-border/50" />
+            <span className="text-xs text-text-muted">atau paste manual</span>
+            <div className="flex-1 h-px bg-border/50" />
+          </div>
+
+          {/* Paste Text Section */}
           <div>
             <label htmlFor="batch-proxy-text" className="text-sm font-medium text-text-main mb-1 block">Paste Proxy List (One per line)</label>
             <textarea
               id="batch-proxy-text"
               value={batchImportText}
               onChange={(e) => setBatchImportText(e.target.value)}
-              placeholder={"http://user:pass@127.0.0.1:7897\n127.0.0.1:7897:user:pass"}
-              className="w-full min-h-[180px] py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-primary/25 focus:border-primary/50 transition-all"
+              placeholder={"127.0.0.1:7897\n127.0.0.1:7897:user:pass\nhttp://user:pass@127.0.0.1:7897"}
+              disabled={batchImportProgress?.status?.match(/reading|parsing|importing/)}
+              className="w-full min-h-[120px] py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-primary/25 focus:border-primary/50 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             />
             <p className="text-xs text-text-muted mt-1">
-              Supported formats: protocol://user:pass@host:port, host:port:user:pass
+              Supported: ip:port, ip:port:user:pass, protocol://user:pass@host:port
             </p>
           </div>
 
+          {/* Progress Bar */}
+          {batchImportProgress && batchImportProgress.status !== "idle" && (
+            <div className="flex flex-col gap-2 rounded-lg border border-border/50 bg-black/[0.02] dark:bg-white/[0.02] p-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-text-main">
+                  {batchImportProgress.status === "reading" && "Membaca file..."}
+                  {batchImportProgress.status === "parsing" && "Parsing proxy..."}
+                  {batchImportProgress.status === "importing" && `Importing... ${batchImportProgress.current}/${batchImportProgress.total}`}
+                  {batchImportProgress.status === "done" && "Selesai!"}
+                </span>
+                {batchImportProgress.total > 0 && (
+                  <span className="font-semibold text-primary">
+                    {Math.round((batchImportProgress.current / batchImportProgress.total) * 100)}%
+                  </span>
+                )}
+              </div>
+              
+              {/* Progress Bar Visual */}
+              <div className="h-2 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                <div
+                  className={`h-full rounded-full transition-all duration-200 ${
+                    batchImportProgress.status === "done" ? "bg-green-500" : "bg-primary"
+                  }`}
+                  style={{
+                    width: batchImportProgress.total > 0 
+                      ? `${Math.min(100, Math.round((batchImportProgress.current / batchImportProgress.total) * 100))}%` 
+                      : "0%",
+                  }}
+                />
+              </div>
+
+              {/* Status Counts */}
+              {(batchImportProgress.created > 0 || batchImportProgress.skipped > 0 || batchImportProgress.failed > 0) && (
+                <div className="flex items-center gap-3 text-xs">
+                  {batchImportProgress.created > 0 && (
+                    <span className="text-green-600 dark:text-green-400">
+                      ✓ {batchImportProgress.created} sukses
+                    </span>
+                  )}
+                  {batchImportProgress.skipped > 0 && (
+                    <span className="text-yellow-600 dark:text-yellow-400">
+                      ⊘ {batchImportProgress.skipped} duplikat
+                    </span>
+                  )}
+                  {batchImportProgress.failed > 0 && (
+                    <span className="text-red-500">
+                      ✗ {batchImportProgress.failed} gagal
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <Button fullWidth onClick={handleBatchImport} disabled={!batchImportText.trim() || importing}>
-              {importing ? "Importing..." : "Import"}
+            <Button 
+              fullWidth 
+              onClick={handleBatchImport} 
+              disabled={!batchImportText.trim() || importing || batchImportProgress?.status?.match(/reading|parsing|importing/)}
+              loading={importing}
+            >
+              {importing ? "Importing..." : "Import from Text"}
             </Button>
-            <Button fullWidth variant="ghost" onClick={closeBatchImportModal} disabled={importing}>
+            <Button 
+              fullWidth 
+              variant="ghost" 
+              onClick={closeBatchImportModal} 
+              disabled={importing || batchImportProgress?.status?.match(/reading|parsing|importing/)}
+            >
               Cancel
             </Button>
           </div>

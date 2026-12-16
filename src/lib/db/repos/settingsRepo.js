@@ -69,6 +69,12 @@ const DEFAULT_SETTINGS = {
   pxpipeTimeoutMs: 15000,
   // Per-provider user header overrides applied at dispatch: { [providerId]: { headers: {..} } }
   providerOverrides: {},
+  // Auto farm proxy settings
+  autoFarmEnabled: false,
+  autoFarmIntervalHours: 1,
+  autoFarmMaxProxies: 500,
+  autoFarmLastRunAt: null,
+  autoFarmNextRunAt: null,
 };
 
 async function readRaw() {
