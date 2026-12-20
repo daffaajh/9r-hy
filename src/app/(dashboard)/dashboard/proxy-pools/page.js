@@ -52,7 +52,15 @@ export default function ProxyPoolsPage() {
   const [autoEnabled, setAutoEnabled] = useState(false);
   const [autoLastRunAt, setAutoLastRunAt] = useState(null);
   const [farmState, setFarmState] = useState(null);
-  const [builtinSourcesCount, setBuiltinSourcesCount] = useState(53);
+  const [autoFarmEnabled, setAutoFarmEnabled] = useState(false);
+  const [autoFarmIntervalHours, setAutoFarmIntervalHours] = useState(1);
+  const [autoFarmMaxProxies, setAutoFarmMaxProxies] = useState(500);
+  const [autoFarmLastRunAt, setAutoFarmLastRunAt] = useState(null);
+  const [autoFarmNextRunAt, setAutoFarmNextRunAt] = useState(null);
+  const [autoFarmState, setAutoFarmState] = useState(null);
+  const [autoFarmBusy, setAutoFarmBusy] = useState(false);
+  const wasAutoFarmRunningRef = useRef(false);
+  const [builtinSourcesCount, setBuiltinSourcesCount] = useState(84);
   const [customSources, setCustomSources] = useState([]);
   const [showSourcesModal, setShowSourcesModal] = useState(false);
   const [newSourceUrl, setNewSourceUrl] = useState("");
@@ -149,6 +157,17 @@ export default function ProxyPoolsPage() {
             wasApplyRunningRef.current = true;
           }
         }
+        if (typeof data.autoFarmEnabled === "boolean") setAutoFarmEnabled(data.autoFarmEnabled);
+        if (typeof data.autoFarmIntervalHours === "number") setAutoFarmIntervalHours(data.autoFarmIntervalHours);
+        if (typeof data.autoFarmMaxProxies === "number") setAutoFarmMaxProxies(data.autoFarmMaxProxies);
+        if (data.autoFarmLastRunAt !== undefined) setAutoFarmLastRunAt(data.autoFarmLastRunAt || null);
+        if (data.autoFarmNextRunAt !== undefined) setAutoFarmNextRunAt(data.autoFarmNextRunAt || null);
+        if (data.autoFarm) {
+          setAutoFarmState(data.autoFarm);
+          if (data.autoFarm.running) {
+            wasAutoFarmRunningRef.current = true;
+          }
+        }
         return data;
       })
       .catch(() => null);
@@ -160,7 +179,7 @@ export default function ProxyPoolsPage() {
   }, [fetchProxyPools, refreshAutoFetchMeta]);
 
   useEffect(() => {
-    if (!autoFetching && !farmState?.running && !applyProgress?.running) return;
+    if (!autoFetching && !farmState?.running && !applyProgress?.running && !autoFarmState?.running) return;
     const timer = setInterval(async () => {
       const data = await refreshAutoFetchMeta();
       if (data?.farm && !data.farm.running && wasFarmRunningRef.current) {
@@ -198,9 +217,75 @@ export default function ProxyPoolsPage() {
           );
         }
       }
+      if (data?.autoFarm && !data.autoFarm.running && wasAutoFarmRunningRef.current) {
+        wasAutoFarmRunningRef.current = false;
+        await fetchProxyPools();
+        const r = data.autoFarm.lastResult || {};
+        if (data.autoFarm.phase === "error") {
+          notify.error(r.error || "Auto farm gagal");
+        } else {
+          notify.success(
+            `Auto Farm selesai: +${r.farmed || 0} proxy baru (Valid: ${r.valid || 0}, Removed: ${r.removed || 0})`
+          );
+        }
+      }
     }, 2500);
     return () => clearInterval(timer);
-  }, [autoFetching, farmState?.running, applyProgress?.running, refreshAutoFetchMeta, fetchProxyPools, notify]);
+  }, [autoFetching, farmState?.running, applyProgress?.running, autoFarmState?.running, refreshAutoFetchMeta, fetchProxyPools, notify]);
+
+  const handleToggleAutoFarm = async (nextEnabled) => {
+    setAutoFarmBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "auto-farm-toggle",
+          enabled: nextEnabled,
+          intervalHours: Number(autoFarmIntervalHours) || 1,
+          maxProxies: Number(autoFarmMaxProxies) || 500,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to update Auto Farm");
+      setAutoFarmEnabled(Boolean(data.enabled));
+      if (data.autoFarm) {
+        setAutoFarmState(data.autoFarm);
+        if (data.autoFarm.running) wasAutoFarmRunningRef.current = true;
+      }
+      await refreshAutoFetchMeta();
+      notify.success(
+        nextEnabled
+          ? `Auto Farm aktif (tiap ${data.intervalHours || 1} jam, target ${data.maxProxies || 500} proxy)`
+          : "Auto Farm dimatikan"
+      );
+    } catch (err) {
+      notify.error(err?.message || "Gagal update Auto Farm");
+    } finally {
+      setAutoFarmBusy(false);
+    }
+  };
+
+  const handleRunAutoFarmNow = async () => {
+    setAutoFarmBusy(true);
+    try {
+      const res = await fetch("/api/proxy-pools/auto-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "auto-farm-run" }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) throw new Error(data.error || "Auto farm sudah berjalan");
+      wasAutoFarmRunningRef.current = true;
+      if (data.autoFarm) setAutoFarmState(data.autoFarm);
+      await refreshAutoFetchMeta();
+      notify.info("Auto Farm revalidation & farming dimulai di background...");
+    } catch (err) {
+      notify.error(err?.message || "Gagal menjalankan Auto Farm");
+    } finally {
+      setAutoFarmBusy(false);
+    }
+  };
 
   const resetForm = () => {
     setEditingProxyPool(null);
@@ -1415,6 +1500,67 @@ export default function ProxyPoolsPage() {
             onChange={handleToggleAutoHttp}
             label="Auto 2-Day HTTP"
           />
+        </div>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/60 bg-black/[0.02] px-3 py-2.5 dark:bg-white/[0.02]">
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-text-main">Auto Farm Proxy (Revalidate & Refill Scheduler)</p>
+            <p className="text-xs text-text-muted">
+              Revalidates existing proxies, removes dead ones, and farms fresh proxies up to target every {autoFarmIntervalHours}h.
+              {autoFarmLastRunAt ? ` Last run: ${formatDateTime(autoFarmLastRunAt)}` : ""}
+              {autoFarmEnabled && autoFarmNextRunAt ? ` · Next: ${formatDateTime(autoFarmNextRunAt)}` : ""}
+            </p>
+            {autoFarmState?.running && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                <Badge variant="info">Auto Farm: {autoFarmState.phase || "running"}</Badge>
+                <span className="tabular-nums text-text-muted">
+                  Tested: {autoFarmState.testedProxies || 0}/{autoFarmState.totalProxies || 0}
+                </span>
+                <Badge variant="success">Valid: {autoFarmState.validProxies || 0}</Badge>
+                <Badge variant="error">Removed: {autoFarmState.removedProxies || 0}</Badge>
+                <Badge variant="default">Farmed: +{autoFarmState.farmedProxies || 0}</Badge>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1 text-xs text-text-muted">
+              <span>Interval(h):</span>
+              <input
+                type="number"
+                min={1}
+                max={24}
+                value={autoFarmIntervalHours}
+                onChange={(e) => setAutoFarmIntervalHours(Math.max(1, Math.min(24, Number(e.target.value) || 1)))}
+                className="w-14 rounded-md border border-border bg-bg px-2 py-1 text-xs text-text-main"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-xs text-text-muted">
+              <span>Max:</span>
+              <input
+                type="number"
+                min={100}
+                max={2000}
+                step={50}
+                value={autoFarmMaxProxies}
+                onChange={(e) => setAutoFarmMaxProxies(Math.max(100, Math.min(2000, Number(e.target.value) || 500)))}
+                className="w-16 rounded-md border border-border bg-bg px-2 py-1 text-xs text-text-main"
+              />
+            </label>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="play_arrow"
+              disabled={autoFarmBusy || autoFarmState?.running}
+              onClick={handleRunAutoFarmNow}
+            >
+              Run Now
+            </Button>
+            <Toggle
+              checked={autoFarmEnabled}
+              disabled={autoFarmBusy}
+              onChange={handleToggleAutoFarm}
+              label="Auto Farm"
+            />
+          </div>
         </div>
         {(autoFetching || farmState?.running || (farmState && (farmState.valid > 0 || farmState.lost > 0))) && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-3 py-2 text-xs">

@@ -8,7 +8,7 @@
 ## New Features
 
 ### 1. Home Dashboard Page
-**Location:** `/dashboard/home`
+**Location:** `/dashboard/home` (accessible from Sidebar → **Home**)
 
 New landing page with:
 - **Top Providers Leaderboard** - Chart showing most used providers by request count
@@ -45,9 +45,9 @@ New landing page with:
 - Auto-close modal after completion
 
 ### 4. Auto Farm Proxy (1 Hour Interval)
-**Location:** Background scheduler
+**Location:** Background scheduler (`src/instrumentation.js` → `startAutoFarmScheduler`) & UI controls on `/dashboard/proxy-pools`
 
-- Automatic proxy farming every 1 hour
+- Automatic proxy farming every 1 hour (auto-starts on server boot)
 - Smart revalidation flow:
   1. Test all existing proxies
   2. Remove dead proxies
@@ -55,13 +55,13 @@ New landing page with:
   4. Farm new proxies up to target
   5. Validate new proxies
   6. Save only valid ones
-- Configurable via settings:
-  - `AUTO_FARM_ENABLED` - Enable/disable auto farming
-  - `AUTO_FARM_INTERVAL_HOURS` - Farm interval (default: 1)
-  - `MAX_PROXIES` - Target proxy count (default: 500-1000)
+- Configurable via database settings & `/dashboard/proxy-pools` UI:
+  - `autoFarmEnabled` - Enable/disable auto farming
+  - `autoFarmIntervalHours` - Farm interval in hours (default: `1`)
+  - `autoFarmMaxProxies` - Target proxy count (default: `500`, range `100–2000`)
 
 ### 5. Extended Free Proxy Sources
-- Added 500+ free proxy sources
+- 84 built-in free proxy sources (53 priority + 31 fallback) + unlimited custom sources
 - Multiple source types: raw text, HTML tables, JSON
 - Auto-validation before saving
 - Continuous self-healing
@@ -96,7 +96,8 @@ New landing page with:
 ### API Endpoints Added
 - `GET /api/keys/default` - Get first active API key
 - `GET /api/system/specs` - Get server CPU/RAM info
-- `POST /api/proxy-pools/upload` - Upload proxy .txt file (with progress)
+- `POST /api/proxy-pools/auto-fetch` (`auto-farm-toggle`, `auto-farm-run`, `auto-farm-status`) - Manage 1-hour Auto Farm scheduler
+- Client-side `.txt` batch upload posts directly to `POST /api/proxy-pools` with progress tracking & deduplication
 
 ### Database Schema
 No schema changes in this update.
@@ -111,17 +112,15 @@ No schema changes in this update.
 
 ## Configuration
 
-New environment variables:
-```env
-# Auto Farm Settings
-AUTO_FARM_ENABLED=true
-AUTO_FARM_INTERVAL_HOURS=1
-MAX_PROXIES=1000
-
-# Proxy Sources
-PROXY_SOURCES_BUILTIN=53
-PROXY_SOURCES_CUSTOM=0
+Stored in SQLite `settings` (editable from `/dashboard/proxy-pools` UI):
+```json
+{
+  "autoFarmEnabled": false,
+  "autoFarmIntervalHours": 1,
+  "autoFarmMaxProxies": 500
+}
 ```
+Built-in proxy sources: `84` (`53` priority + `31` fallback) + custom user sources.
 
 ---
 

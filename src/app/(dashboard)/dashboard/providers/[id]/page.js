@@ -116,6 +116,11 @@ export default function ProviderDetailPage() {
   const [importingQoderModels, setImportingQoderModels] = useState(false);
   const [importingClineModels, setImportingClineModels] = useState(false);
   const { copied, copy } = useCopyToClipboard();
+  // Run All Models state
+  const [runAllModelsRunning, setRunAllModelsRunning] = useState(false);
+  const [runAllModelsProgress, setRunAllModelsProgress] = useState(null);
+  const [runAllModelsSummary, setRunAllModelsSummary] = useState(null);
+  const [runAllModelsResults, setRunAllModelsResults] = useState({});
 
   const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
 
@@ -1406,6 +1411,99 @@ export default function ProviderDetailPage() {
     }
   };
 
+  // Run All Models: test all models using the first active connection
+  const handleRunAllModels = async () => {
+    if (runAllModelsRunning) return;
+    
+    const activeConnection = connections.find((c) => c.isActive !== false);
+    if (!activeConnection) {
+      alert(translate("Please add an active connection first"));
+      return;
+    }
+
+    // Get all models to test
+    const allModels = [
+      ...models,
+      ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
+    ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; });
+    const disabledSet = new Set(disabledModelIds);
+    const displayModels = allModels.filter((m) => !disabledSet.has(m.id));
+    const customModelRows = getProviderCustomModelRows({
+      customModels,
+      modelAliases,
+      providerAlias: providerStorageAlias,
+      builtInModels: models,
+      type: "llm",
+    });
+
+    const allModelIds = [
+      ...customModelRows.map((m) => m.id),
+      ...displayModels.map((m) => m.id),
+    ];
+
+    if (allModelIds.length === 0) {
+      alert(translate("No models to test"));
+      return;
+    }
+
+    setRunAllModelsRunning(true);
+    setRunAllModelsProgress({ current: 0, total: allModelIds.length });
+    setRunAllModelsSummary(null);
+    setRunAllModelsResults({});
+    setModelTestResults({});
+
+    try {
+      const res = await fetch(`/api/providers/${activeConnection.id}/test-models`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        alert(data.error || translate("Failed to test models"));
+        return;
+      }
+
+      // Process results
+      const results = data.results || [];
+      const newResults = {};
+      let passed = 0;
+      let failed = 0;
+
+      results.forEach((result, index) => {
+        setRunAllModelsProgress({ current: index + 1, total: allModelIds.length });
+        newResults[result.modelId] = {
+          ok: result.ok,
+          latencyMs: result.latencyMs,
+          error: result.error,
+        };
+        if (result.ok) passed += 1;
+        else failed += 1;
+      });
+
+      setRunAllModelsResults(newResults);
+      
+      // Update modelTestResults for ModelRow display
+      const testStatusMap = {};
+      results.forEach((result) => {
+        testStatusMap[result.modelId] = result.ok ? "ok" : "error";
+      });
+      setModelTestResults(testStatusMap);
+
+      setRunAllModelsSummary({
+        total: results.length,
+        passed,
+        failed,
+      });
+    } catch (error) {
+      console.log("Error running all models:", error);
+      alert(translate("Failed to test models") + ": " + error.message);
+    } finally {
+      setRunAllModelsRunning(false);
+      setRunAllModelsProgress(null);
+    }
+  };
+
   const renderModelsSection = () => {
     if (isCompatible) {
       return (
@@ -1468,6 +1566,7 @@ export default function ProviderDetailPage() {
             isFree={false}
             caps={getCaps(`${providerId}/${model.id}`)}
             thinkingSuffix={resolveThinkingSuffix(model.id)}
+            latencyMs={runAllModelsResults[model.id]?.latencyMs}
           />
         ))}
 
@@ -1494,6 +1593,7 @@ export default function ProviderDetailPage() {
               onDisable={() => handleDisableModel(model.id)}
               caps={getCaps(`${providerId}/${model.id}`)}
               thinkingSuffix={resolveThinkingSuffix(model.id)}
+              latencyMs={runAllModelsResults[model.id]?.latencyMs}
             />
           );
         })}
@@ -2110,7 +2210,18 @@ export default function ProviderDetailPage() {
             ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; }).map((m) => m.id);
             const activeIds = allIds.filter((id) => !disabledModelIds.includes(id));
             return (
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="science"
+                  onClick={handleRunAllModels}
+                  disabled={runAllModelsRunning || connections.filter((c) => c.isActive !== false).length === 0}
+                >
+                  {runAllModelsRunning
+                    ? `Testing... ${runAllModelsProgress ? `(${runAllModelsProgress.current}/${runAllModelsProgress.total})` : ""}`
+                    : `Run All Models (${activeIds.length})`}
+                </Button>
                 {disabledModelIds.length > 0 && (
                   <Button size="sm" variant="secondary" icon="restart_alt" onClick={handleEnableAll}>
                     Active All
@@ -2152,6 +2263,16 @@ export default function ProviderDetailPage() {
                 </div>
               );
             })()}
+          </div>
+        )}
+        {/* Run All Models Summary */}
+        {runAllModelsSummary && (
+          <div className="mb-3 rounded-lg border border-black/10 bg-black/[0.02] px-3 py-2 text-xs text-text-muted dark:border-white/10 dark:bg-white/[0.03]">
+            <div className="flex flex-wrap items-center gap-3">
+              <span>Total: {runAllModelsSummary.total}</span>
+              <span className="text-green-600 dark:text-green-400">Passed: {runAllModelsSummary.passed}</span>
+              <span className="text-red-600 dark:text-red-400">Failed: {runAllModelsSummary.failed}</span>
+            </div>
           </div>
         )}
         {providerId === "zed" && !!liveModelsError && (

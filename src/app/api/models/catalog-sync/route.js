@@ -1,24 +1,46 @@
 import { NextResponse } from "next/server";
 import fs from "node:fs";
-import { getSyncState, syncModelCatalog } from "@/lib/modelCatalog/sync.js";
+import { getSyncState, syncModelCatalog, computeStats } from "@/lib/modelCatalog/sync.js";
 import { CATALOG_FILE } from "open-sse/providers/catalogOverride.js";
 
 // GET /api/models/catalog-sync - Sync status and what the catalog currently holds
 export async function GET() {
   const state = getSyncState();
   let catalog = null;
+  let stats = null;
+  
   try {
     const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
     catalog = {
       syncedAt: parsed.syncedAt,
       models: Object.keys(parsed.models || {}).length,
       providers: Object.keys(parsed.providers || {}).length,
+      prices: Object.keys(parsed.prices || {}).length,
       bytes: fs.statSync(CATALOG_FILE).size,
     };
+    
+    // Get stored stats
+    if (parsed._stats) {
+      stats = parsed._stats;
+    }
+    
+    // Context window distribution from stored stats
+    const contextDistribution = parsed._stats?.modelsByContextRange || {};
+    
+    return NextResponse.json({ 
+      ...state, 
+      catalog,
+      stats: stats ? {
+        ...stats,
+        contextDistribution,
+      } : null,
+    });
   } catch {
     catalog = null;
+    stats = null;
   }
-  return NextResponse.json({ ...state, catalog });
+  
+  return NextResponse.json({ ...state, catalog, stats });
 }
 
 // POST /api/models/catalog-sync - Run a sync now instead of waiting for the timer

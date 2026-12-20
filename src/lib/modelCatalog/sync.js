@@ -41,15 +41,119 @@ export const PROVIDER_ALIASES = {
 
 let state = { running: false, lastSync: null, lastError: null, lastResult: null, etag: null, fileVersion: null };
 let timer = null;
+let previousCatalog = null; // Track previous state for cleanup
 
 export function getSyncState() {
   return { ...state, file: CATALOG_FILE, url: CATALOG_URL, intervalMs: SYNC_INTERVAL_MS };
+}
+
+// Context window ranges for stats
+const CONTEXT_RANGES = [
+  { label: "4K", max: 4096 },
+  { label: "8K", max: 8192 },
+  { label: "32K", max: 32768 },
+  { label: "128K", max: 131072 },
+  { label: "200K+", max: 200000 },
+  { label: "1M+", max: 1000000 },
+];
+
+// Compute stats from catalog
+export function computeStats(catalog, entries) {
+  const stats = {
+    totalModels: 0,
+    totalProviders: Object.keys(catalog || {}).length,
+    modelsPerProvider: {},
+    contextWindowStats: {},
+    modelsByContextRange: {},
+  };
+
+  // Initialize context range counts
+  for (const range of CONTEXT_RANGES) {
+    stats.modelsByContextRange[range.label] = 0;
+  }
+
+  // Count from upstream catalog
+  for (const [providerId, provider] of Object.entries(catalog || {})) {
+    const modelCount = Object.keys(provider?.models || {}).length;
+    stats.totalModels += modelCount;
+    stats.modelsPerProvider[providerId] = modelCount;
+
+    // Context window distribution
+    for (const [modelId, model] of Object.entries(provider?.models || {})) {
+      const context = model?.limit?.context || 0;
+      if (context > 0) {
+        for (const range of CONTEXT_RANGES) {
+          if (context <= range.max) {
+            stats.modelsByContextRange[range.label]++;
+            break;
+          }
+          if (range.label === "1M+") {
+            stats.modelsByContextRange[range.label]++;
+          }
+        }
+      }
+    }
+  }
+
+  // Context window stats from registered models
+  const contextWindows = [];
+  for (const { provider, model, current } of entries || []) {
+    if (current?.contextWindow) {
+      contextWindows.push(current.contextWindow);
+    }
+  }
+  if (contextWindows.length > 0) {
+    stats.contextWindowStats = {
+      min: Math.min(...contextWindows),
+      max: Math.max(...contextWindows),
+      avg: Math.round(contextWindows.reduce((a, b) => a + b, 0) / contextWindows.length),
+      count: contextWindows.length,
+    };
+  }
+
+  return stats;
 }
 
 // "zai-org/GLM-4.6V:free" -> "glm-4.6v"
 function baseId(modelId) {
   const withoutVendor = modelId.includes("/") ? modelId.split("/").pop() : modelId;
   return withoutVendor.toLowerCase().split(":")[0];
+}
+
+// Find models that exist in catalog but not in upstream (deprecated)
+function findDeprecatedModels(catalog, previousModels) {
+  if (!previousModels) return [];
+  
+  const currentModelKeys = new Set();
+  for (const [providerId, provider] of Object.entries(catalog || {})) {
+    for (const modelId of Object.keys(provider?.models || {})) {
+      currentModelKeys.add(`${providerId}:${baseId(modelId)}`);
+    }
+  }
+
+  const deprecated = [];
+  for (const key of Object.keys(previousModels)) {
+    if (!currentModelKeys.has(key)) {
+      deprecated.push(key);
+    }
+  }
+  return deprecated;
+}
+
+// Load previous catalog for comparison
+function loadPreviousCatalog() {
+  try {
+    const raw = fs.readFileSync(CATALOG_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    return {
+      models: parsed?.models || {},
+      providers: parsed?.providers || {},
+      prices: parsed?.prices || {},
+      syncedAt: parsed?.syncedAt,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function writeAtomic(file, contents) {
@@ -252,13 +356,36 @@ export async function syncModelCatalog() {
     } else if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     } else {
+      // Load previous catalog before overwriting (for cleanup detection)
+      const previous = loadPreviousCatalog();
+      
       // ~23ms to parse, once a day, on a server that is otherwise idle at this
       // point — not worth a worker thread.
       const catalog = await response.json();
       const etag = response.headers.get("etag") || null;
       const entries = await collectEntries();
       const { models, providers, prices } = build(catalog, entries);
-      const serialized = JSON.stringify({ v: CATALOG_VERSION, etag, syncedAt: Date.now(), models, providers, prices });
+      
+      // Find deprecated models (exist in previous but not in upstream)
+      const deprecatedModels = findDeprecatedModels(catalog, previous?.models || null);
+      
+      // Compute stats
+      const stats = computeStats(catalog, entries);
+      
+      const serialized = JSON.stringify({ 
+        v: CATALOG_VERSION, 
+        etag, 
+        syncedAt: Date.now(), 
+        models, 
+        providers, 
+        prices,
+        // Store stats in catalog for dashboard
+        _stats: {
+          totalUpstreamModels: stats.totalModels,
+          totalUpstreamProviders: stats.totalProviders,
+          modelsByContextRange: stats.modelsByContextRange,
+        },
+      });
 
       writeAtomic(CATALOG_FILE, serialized);
       writeAtomic(CATALOG_RAW_FILE, JSON.stringify(slim(catalog)));
@@ -266,14 +393,25 @@ export async function syncModelCatalog() {
       state.etag = etag;
       state.fileVersion = CATALOG_VERSION;
       invalidateCatalog();
+      
+      // Log deprecated models
+      if (deprecatedModels.length > 0) {
+        console.log(`[modelCatalog] ${deprecatedModels.length} deprecated models removed: ${deprecatedModels.slice(0, 5).join(", ")}${deprecatedModels.length > 5 ? "..." : ""}`);
+      }
+      
       result = {
         status: "updated",
         etag,
         bytes: Buffer.byteLength(serialized),
         models: Object.keys(models).length,
         providers: Object.keys(providers).length,
+        // New fields for dashboard
+        added: 0, // Would need deeper comparison to track
+        removed: deprecatedModels.length,
+        deprecatedModels: deprecatedModels.slice(0, 20), // Limit to 20 for response
+        stats,
       };
-      console.log(`[modelCatalog] ${result.models} models, ${result.providers} providers, ${(result.bytes / 1024).toFixed(1)}KB`);
+      console.log(`[modelCatalog] ${result.models} models, ${result.providers} providers, ${(result.bytes / 1024).toFixed(1)}KB, ${deprecatedModels.length} deprecated removed`);
     }
 
     state.lastSync = Date.now();

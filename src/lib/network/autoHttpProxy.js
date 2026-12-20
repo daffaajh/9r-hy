@@ -2032,14 +2032,16 @@ export async function revalidateAndFarm() {
                   boundConnectionId: null,
                   boundConnectionLabel: null,
                 });
-                
-                excludeUrls.add(item.proxyUrl.toLowerCase());
-                farmedCount++;
-                remainingToFarm--;
-                
-                updateAutoFarmState({
-                  farmedProxies: farmedCount,
-                });
+
+                if (created) {
+                  excludeUrls.add(item.proxyUrl.toLowerCase());
+                  farmedCount++;
+                  remainingToFarm--;
+
+                  updateAutoFarmState({
+                    farmedProxies: farmedCount,
+                  });
+                }
               }
 
               console.log(`[AutoFarm] Batch ${farmAttempts}: farmed ${found.active.length} proxies, ${remainingToFarm} more needed`);
