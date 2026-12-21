@@ -83,17 +83,81 @@ function pruneOldLocalBackups() {
   return removed;
 }
 
-export async function sendBackupToDiscord(jsonString, baseFilename, stats, settings) {
-  const webhookUrl = getDiscordWebhookUrl(settings);
+export function getBackupDiscordWebhookUrl(settings = {}) {
+  const dedicated = String(settings?.autoBackupWebhookUrl || "").trim();
+  if (isValidDiscordWebhookUrl(dedicated)) return dedicated;
+  return getDiscordWebhookUrl(settings);
+}
+
+function isSafeBackupFilename(name) {
+  return typeof name === "string" && /^9router-backup-[0-9TZ_-]+\.json(?:\.gz)?$/.test(name);
+}
+
+export function getLocalBackupFile(filename) {
+  if (!isSafeBackupFilename(filename)) return null;
+  const fullPath = path.join(BACKUPS_DIR, filename);
+  if (!fs.existsSync(fullPath)) return null;
+  return { filename, fullPath, buffer: fs.readFileSync(fullPath) };
+}
+
+export function deleteLocalBackup(filename) {
+  if (!isSafeBackupFilename(filename)) return false;
+  const fullPath = path.join(BACKUPS_DIR, filename);
+  if (!fs.existsSync(fullPath)) return false;
+  fs.unlinkSync(fullPath);
+  return true;
+}
+
+export function deleteAllLocalBackups() {
+  const files = listLocalBackups();
+  let removed = 0;
+  for (const f of files) {
+    if (deleteLocalBackup(f.name)) removed += 1;
+  }
+  return removed;
+}
+
+function buildMultipartBody(fields, file) {
+  const boundary = `----9RouterBackupBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
+  const chunks = [];
+  for (const [name, value] of Object.entries(fields)) {
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\nContent-Type: application/json\r\n\r\n${value}\r\n`,
+        "utf8"
+      )
+    );
+  }
+  if (file) {
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${file.fieldName}"; filename="${file.filename}"\r\nContent-Type: ${file.contentType}\r\n\r\n`,
+        "utf8"
+      )
+    );
+    chunks.push(file.buffer);
+    chunks.push(Buffer.from("\r\n", "utf8"));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, "utf8"));
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat(chunks),
+  };
+}
+
+export async function sendBackupToDiscord(jsonStringOrBuffer, baseFilename, stats, settings) {
+  const webhookUrl = getBackupDiscordWebhookUrl(settings);
   if (!isValidDiscordWebhookUrl(webhookUrl)) {
-    return { sent: false, error: "Discord webhook belum diatur di Profile > Security" };
+    return { sent: false, error: "Discord webhook belum diatur (atur di sini atau di Profile > Security)" };
   }
 
-  let fileBuf = Buffer.from(jsonString, "utf8");
+  let fileBuf = Buffer.isBuffer(jsonStringOrBuffer)
+    ? jsonStringOrBuffer
+    : Buffer.from(jsonStringOrBuffer, "utf8");
   let uploadName = baseFilename;
-  let mimeType = "application/json";
+  let mimeType = baseFilename.endsWith(".gz") ? "application/gzip" : "application/json";
 
-  if (fileBuf.length > DISCORD_MAX_RAW_BYTES) {
+  if (!baseFilename.endsWith(".gz") && fileBuf.length > DISCORD_MAX_RAW_BYTES) {
     fileBuf = zlib.gzipSync(fileBuf, { level: 6 });
     uploadName = `${baseFilename}.gz`;
     mimeType = "application/gzip";
@@ -108,28 +172,31 @@ export async function sendBackupToDiscord(jsonString, baseFilename, stats, setti
     description: `Full database & usage backup (${uploadName}).`,
     color: 0x22c55e,
     fields: [
-      { name: "Connections", value: String(stats.connections), inline: true },
-      { name: "API Keys", value: String(stats.apiKeys), inline: true },
-      { name: "Combos", value: String(stats.combos), inline: true },
-      { name: "Usage Rows", value: String(stats.usageHistory), inline: true },
+      { name: "Connections", value: String(stats?.connections ?? "-"), inline: true },
+      { name: "API Keys", value: String(stats?.apiKeys ?? "-"), inline: true },
+      { name: "Combos", value: String(stats?.combos ?? "-"), inline: true },
+      { name: "Usage Rows", value: String(stats?.usageHistory ?? "-"), inline: true },
       { name: "File Size", value: `${(fileBuf.length / 1024).toFixed(1)} KB`, inline: true },
     ],
     timestamp: new Date().toISOString(),
   };
 
-  const form = new FormData();
-  form.append("payload_json", JSON.stringify({ embeds: [embed] }));
-  form.append("files[0]", new Blob([fileBuf], { type: mimeType }), uploadName);
+  // Pure Buffer multipart/form-data avoids cross-realm FormData/Blob issues with patched undici fetch
+  const { contentType, body } = buildMultipartBody(
+    { payload_json: JSON.stringify({ embeds: [embed] }) },
+    { fieldName: "files[0]", filename: uploadName, contentType: mimeType, buffer: fileBuf }
+  );
 
   const res = await fetch(webhookUrl, {
     method: "POST",
-    body: form,
-    signal: AbortSignal.timeout(20000),
+    headers: { "Content-Type": contentType },
+    body,
+    signal: AbortSignal.timeout(25000),
   });
 
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    return { sent: false, error: `Discord HTTP ${res.status}: ${text.slice(0, 120)}` };
+    return { sent: false, error: `Discord HTTP ${res.status}: ${text.slice(0, 140)}` };
   }
 
   return { sent: true, filename: uploadName, bytes: fileBuf.length };

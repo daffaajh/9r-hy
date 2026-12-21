@@ -32,10 +32,13 @@ export default function SettingsPage() {
     autoBackupIntervalHours: 24,
     autoBackupLastRunAt: null,
     autoBackupLastStatus: null,
+    autoBackupWebhookUrl: "",
     webhookConfigured: false,
   });
   const [localBackups, setLocalBackups] = useState([]);
   const [autoBackupBusy, setAutoBackupBusy] = useState(false);
+  const [deletingBackup, setDeletingBackup] = useState(null);
+  const [sendingBackupFile, setSendingBackupFile] = useState(null);
   const fileInputRef = useRef(null);
   const notify = useNotificationStore();
 
@@ -125,6 +128,68 @@ export default function SettingsPage() {
     }
   };
 
+  const handleDeleteLocalBackup = async (filename) => {
+    setDeletingBackup(filename);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete", filename }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        if (Array.isArray(data.localBackups)) setLocalBackups(data.localBackups);
+        notify.success(`Deleted ${filename}`);
+      } else {
+        notify.error(data.error || "Failed to delete backup");
+      }
+    } catch {
+      notify.error("Failed to delete backup");
+    } finally {
+      setDeletingBackup(null);
+    }
+  };
+
+  const handleDeleteAllLocalBackups = async () => {
+    if (typeof window !== "undefined" && !window.confirm("Hapus semua file backup lokal?")) return;
+    setAutoBackupBusy(true);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete-all" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        setLocalBackups([]);
+        notify.success(`Deleted ${data.removed || 0} local backup(s)`);
+      }
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
+
+  const handleSendLocalBackupToDiscord = async (filename) => {
+    setSendingBackupFile(filename);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "send-file", filename }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        notify.success(`Sent ${filename} to Discord!`);
+      } else {
+        notify.error(data.discord?.error || data.error || "Failed to send to Discord");
+      }
+    } catch {
+      notify.error("Failed to send to Discord");
+    } finally {
+      setSendingBackupFile(null);
+    }
+  };
+
   const handleRunAutoBackupNow = async (sendToDiscord = true) => {
     setAutoBackupBusy(true);
     try {
@@ -151,6 +216,68 @@ export default function SettingsPage() {
       notify.error("Auto-backup failed");
     } finally {
       setAutoBackupBusy(false);
+    }
+  };
+
+  const handleDeleteLocalBackup = async (filename) => {
+    setDeletingBackup(filename);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete", filename }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        if (Array.isArray(data.localBackups)) setLocalBackups(data.localBackups);
+        notify.success(`Deleted ${filename}`);
+      } else {
+        notify.error(data.error || "Failed to delete backup");
+      }
+    } catch {
+      notify.error("Failed to delete backup");
+    } finally {
+      setDeletingBackup(null);
+    }
+  };
+
+  const handleDeleteAllLocalBackups = async () => {
+    if (typeof window !== "undefined" && !window.confirm("Hapus semua file backup lokal?")) return;
+    setAutoBackupBusy(true);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete-all" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        setLocalBackups([]);
+        notify.success(`Deleted ${data.removed || 0} local backup(s)`);
+      }
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
+
+  const handleSendLocalBackupToDiscord = async (filename) => {
+    setSendingBackupFile(filename);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "send-file", filename }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        notify.success(`Sent ${filename} to Discord!`);
+      } else {
+        notify.error(data.discord?.error || data.error || "Failed to send to Discord");
+      }
+    } catch {
+      notify.error("Failed to send to Discord");
+    } finally {
+      setSendingBackupFile(null);
     }
   };
 
@@ -277,12 +404,31 @@ export default function SettingsPage() {
                 </Badge>
               </div>
               <p className="text-xs text-text-muted mt-1">
-                Saves backup to <code className="font-mono">./data/backups/</code> (keeps latest 7) and optionally sends the backup file to your Security Discord webhook.
+                Saves backup to <code className="font-mono">./data/backups/</code> (keeps latest 7) and sends the backup file to Discord (uses webhook below, or falls back to Profile &gt; Security webhook).
               </p>
-              {autoBackup.autoBackupLastStatus && (
-                <p className="text-xs text-text-muted mt-1">
-                  Last run: {autoBackup.autoBackupLastRunAt ? new Date(autoBackup.autoBackupLastRunAt).toLocaleString() : "Never"} — {autoBackup.autoBackupLastStatus}
-                </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  value={autoBackup.autoBackupWebhookUrl || ""}
+                  onChange={(e) => setAutoBackup((prev) => ({ ...prev, autoBackupWebhookUrl: e.target.value }))}
+                  placeholder="Optional custom Discord Webhook URL (kosongkan = pakai webhook Profile > Security)"
+                  className="min-w-[260px] flex-1 rounded-md border border-border bg-bg px-2.5 py-1.5 text-xs text-text-main"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={autoBackupBusy}
+                  onClick={() => handleSaveAutoBackup({ autoBackupWebhookUrl: autoBackup.autoBackupWebhookUrl || "" })}
+                >
+                  Save Webhook
+                </Button>
+              </div>
+              {autoBackup.autoBackupLastRunAt && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-muted">
+                  <Badge variant="info" size="sm">Last Backup</Badge>
+                  <span>{new Date(autoBackup.autoBackupLastRunAt).toLocaleString()}</span>
+                  {autoBackup.autoBackupLastStatus && <span>— {autoBackup.autoBackupLastStatus}</span>}
+                </div>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-3">
@@ -317,16 +463,67 @@ export default function SettingsPage() {
           </div>
 
           {localBackups.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {localBackups.map((b) => (
-                <span
-                  key={b.name}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-0.5 text-[11px] font-mono text-text-muted"
-                >
-                  <span>{b.name}</span>
-                  <span>({formatBytes(b.size)})</span>
+            <div className="mt-4 rounded-xl border border-border/60 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+                  Local Backups ({localBackups.length} / 7)
                 </span>
-              ))}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon="delete_sweep"
+                  disabled={autoBackupBusy}
+                  onClick={handleDeleteAllLocalBackups}
+                >
+                  Delete All
+                </Button>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {localBackups.map((b, idx) => (
+                  <div
+                    key={b.name}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/50 bg-black/[0.02] px-2.5 py-1.5 text-xs dark:bg-white/[0.02]"
+                  >
+                    <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-text-main truncate">{b.name}</span>
+                      {idx === 0 && <Badge variant="success" size="sm">Latest</Badge>}
+                      <span className="text-text-muted">{formatBytes(b.size)}</span>
+                      <span className="text-text-muted">· {new Date(b.createdAt).toLocaleString()}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={`/api/backup/auto?download=${encodeURIComponent(b.name)}`}
+                        download={b.name}
+                        className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] font-medium text-text-main hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+                        title="Download this backup"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">download</span>
+                        Download
+                      </a>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        icon="send"
+                        loading={sendingBackupFile === b.name}
+                        disabled={sendingBackupFile === b.name}
+                        onClick={() => handleSendLocalBackupToDiscord(b.name)}
+                        title="Send this backup file to Discord"
+                      >
+                        Discord
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        icon="delete"
+                        loading={deletingBackup === b.name}
+                        disabled={deletingBackup === b.name}
+                        onClick={() => handleDeleteLocalBackup(b.name)}
+                        title="Delete this local backup"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
