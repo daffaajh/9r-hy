@@ -207,6 +207,8 @@ New landing page with:
   - The managed combo **`OpenCode-Combo`** is created/updated: for every model, `oc/<model>` (9r OpenCode) comes first, then `<server-prefix>/<model>` for each bridge server → automatic fallback when 9r is limited
   - Toggle OFF removes the managed combo from the Combo page (the server config stays; re-enabling recreates it)
 - Every bridge server is a separate provider connection, so usage/limits are counted per server name
+- Bridge provider nodes (`ocb-` prefix) are hidden from the Providers list, so servers are managed only inside the OpenCode Combo card
+- The server list shows 12 rows by default with a **Show all (N)** / **Show less** toggle
 - **Model list + test** (inside the card):
   - Each model in the managed combo is listed with its members per server (`9r`, bridge names) as chips
   - Click a chip to test that member (`POST /api/models/test`), or **Test** to test every member of the model; the dot turns 🟢 ok / 🔴 error / 🟡 testing and shows latency

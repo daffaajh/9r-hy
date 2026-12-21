@@ -168,7 +168,14 @@ export default function ProvidersPage() {
         const nodesData = await nodesRes.json();
         if (connectionsRes.ok)
           setConnections(connectionsData.connections || []);
-        if (nodesRes.ok) setProviderNodes(nodesData.nodes || []);
+        if (nodesRes.ok) {
+          // Bridge servers managed by the OpenCode Combo card are not standalone
+          // providers: hide them here so they only appear inside that card.
+          const nodes = (nodesData.nodes || []).filter(
+            (node) => !String(node.prefix || "").toLowerCase().startsWith("ocb-")
+          );
+          setProviderNodes(nodes);
+        }
       } catch (error) {
         console.log("Error fetching data:", error);
       } finally {

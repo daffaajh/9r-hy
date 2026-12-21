@@ -57,6 +57,7 @@ export default function OpenCodeComboCard({ providerId }) {
   const [serverLimit, setServerLimit] = useState({});
   const [selectedModels, setSelectedModels] = useState({});
   const [bulkRunning, setBulkRunning] = useState(false);
+  const [showAllServers, setShowAllServers] = useState(false);
   const [combo, setCombo] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -334,7 +335,8 @@ export default function OpenCodeComboCard({ providerId }) {
           {servers.length === 0 && (
             <p className="text-xs text-text-muted">Belum ada server. Tambahkan bridge server dulu.</p>
           )}
-          {servers.map((server, index) => {
+          {(showAllServers ? servers : servers.slice(0, 12)).map((server) => {
+            const index = servers.indexOf(server);
             const st = serverTest[server.id];
             return (
               <div key={server.id} className="flex flex-col gap-1">
@@ -416,6 +418,11 @@ export default function OpenCodeComboCard({ providerId }) {
               </div>
             );
           })}
+          {servers.length > 12 && (
+            <Button size="xs" variant="ghost" onClick={() => setShowAllServers((v) => !v)}>
+              {showAllServers ? "Show less" : `Show all (${servers.length})`}
+            </Button>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" icon="add" onClick={addServer}>
               Add server
