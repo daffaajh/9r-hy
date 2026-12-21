@@ -304,9 +304,112 @@ export async function GET(request) {
   }
 }
 
-// PUT /api/opencode-combo?provider=opencode
+// POST /api/opencode-combo?provider=opencode
+// Body: { action: "test", baseUrl, apiKey, serverId? }
+// Probes the bridge: public health endpoint + authenticated /v1/models.
+export async function POST(request) {
+  try {
+    const provider = parseProvider(request);
+    if (!provider) return NextResponse.json({ error: "Unsupported provider" }, { status: 400 });
+
+    const body = await request.json().catch(() => ({}));
+
+    // Per-server limit/status: read each bridge's own SQLite-backed limit state.
+    if (body.action === "status") {
+      const settings = await getSettings();
+      const cfg = normalizeConfig(settings.opencodeCombo);
+      const results = {};
+      await Promise.all(cfg.servers.map(async (server) => {
+        if (!server.baseUrl) return;
+        try {
+          const v1 = normalizeBridgeBaseUrl(server.baseUrl);
+          const origin = v1.replace(/\/v1$/, "");
+          const res = await fetch(`${origin}/bridge/status`, {
+            headers: { Authorization: `Bearer ${server.apiKey || ""}`, Accept: "application/json" },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!res.ok) {
+            results[server.id] = { ok: false, error: `HTTP ${res.status}` };
+            return;
+          }
+          const data = await res.json();
+          results[server.id] = {
+            ok: true,
+            name: data.name || server.name,
+            limit: data.limit || { limited: false },
+            ipv4: data.ipv4 || [],
+          };
+        } catch (error) {
+          results[server.id] = { ok: false, error: error?.message || "unreachable" };
+        }
+      }));
+      return NextResponse.json({ ok: true, servers: results });
+    }
+
+    if (body.action !== "test") return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+
+    let apiKey = String(body.apiKey || "").trim();
+    if (!apiKey && body.serverId) {
+      const settings = await getSettings();
+      const cfg = normalizeConfig(settings.opencodeCombo);
+      apiKey = cfg.servers.find((s) => s.id === body.serverId)?.apiKey || "";
+    }
+    if (!body.baseUrl) return NextResponse.json({ ok: false, error: "Base URL is required" }, { status: 400 });
+
+    let v1;
+    try {
+      v1 = normalizeBridgeBaseUrl(body.baseUrl);
+    } catch (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 400 });
+    }
+    const origin = v1.replace(/\/v1$/, "");
+    const started = Date.now();
+
+    // 1) Public health check.
+    let health = null;
+    try {
+      const res = await fetch(`${origin}/bridge/health`, { signal: AbortSignal.timeout(6000) });
+      health = res.ok ? await res.json().catch(() => ({})) : { error: `HTTP ${res.status}` };
+    } catch (error) {
+      health = { error: error?.message || "unreachable" };
+    }
+
+    // 2) Authenticated models probe: validates the API key end-to-end.
+    let models = null;
+    let modelsError = null;
+    try {
+      const res = await fetch(`${v1}/models`, {
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        models = (data?.data || data?.models || []).length;
+      } else {
+        const text = await res.text().catch(() => "");
+        modelsError = `HTTP ${res.status}${text ? `: ${text.slice(0, 160)}` : ""}`;
+      }
+    } catch (error) {
+      modelsError = error?.message || "models probe failed";
+    }
+
+    const ok = models !== null;
+    return NextResponse.json({
+      ok,
+      latencyMs: Date.now() - started,
+      health,
+      models,
+      error: ok ? null : modelsError || health?.error || "Server not reachable",
+    });
+  } catch (error) {
+    console.log("Error testing opencode combo server:", error);
+    return NextResponse.json({ ok: false, error: error?.message || "Failed to test server" }, { status: 500 });
+  }
+}
 // Body: { enabled, servers: [{ id, name, baseUrl, apiKey }] }
 // Empty apiKey on an existing server keeps the stored key.
+// PUT /api/opencode-combo?provider=opencode
+// Body: { enabled, servers: [{ id, name, baseUrl, apiKey }] }
 export async function PUT(request) {
   try {
     const provider = parseProvider(request);

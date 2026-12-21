@@ -20,6 +20,25 @@ function mapServers(list) {
   }));
 }
 
+function formatResetLabel(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime())
+    ? ""
+    : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatRemaining(seconds) {
+  const total = Math.ceil(Number(seconds) || 0);
+  if (total <= 0) return "";
+  if (total < 60) return `${total} dtk`;
+  const minutes = Math.ceil(total / 60);
+  if (minutes < 60) return `${minutes} mnt`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} jam ${rest} mnt` : `${hours} jam`;
+}
+
 /**
  * OpenCode Combo card: manages bridge servers and the managed "OpenCode-Combo".
  * Toggle ON creates/updates the combo; toggle OFF removes it from the Combo page.
@@ -33,9 +52,28 @@ export default function OpenCodeComboCard({ providerId }) {
   const [modelGroups, setModelGroups] = useState([]);
   const [excludedModels, setExcludedModels] = useState([]);
   const [modelTest, setModelTest] = useState({});
+  const [serverTest, setServerTest] = useState({});
+  const [serverLimit, setServerLimit] = useState({});
   const [combo, setCombo] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  // Read each bridge server's own limit state (/bridge/status, SQLite-backed).
+  const checkLimits = async (list) => {
+    const targets = (list || []).filter((s) => s.baseUrl);
+    if (targets.length === 0) return;
+    try {
+      const res = await fetch(`/api/opencode-combo?provider=${encodeURIComponent(providerId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "status" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.servers) setServerLimit(data.servers);
+    } catch {
+      // status check is best-effort
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -48,6 +86,7 @@ export default function OpenCodeComboCard({ providerId }) {
       setModelGroups(data.models || []);
       setExcludedModels(data.excludedModels || []);
       setCombo(data.combo || null);
+      if (data.enabled) checkLimits(mapped);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -80,6 +119,7 @@ export default function OpenCodeComboCard({ providerId }) {
       setModelGroups(data.models || []);
       setExcludedModels(data.excludedModels || []);
       setCombo(data.combo || null);
+      if (data.enabled) checkLimits(mapped);
       setNotice(
         data.enabled
           ? `Combo aktif${data.combo ? ` (${data.combo.models} model)` : ""}.`
@@ -105,6 +145,35 @@ export default function OpenCodeComboCard({ providerId }) {
 
   const removeServer = (index) => {
     setServers((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  // Test one bridge server: health + authenticated /v1/models using its URL/key.
+  const testServer = async (server) => {
+    setServerTest((prev) => ({ ...prev, [server.id]: { state: "testing" } }));
+    try {
+      const res = await fetch(`/api/opencode-combo?provider=${encodeURIComponent(providerId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "test",
+          serverId: server.id,
+          baseUrl: server.baseUrl,
+          apiKey: server.apiKey,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setServerTest((prev) => ({
+        ...prev,
+        [server.id]: {
+          state: data.ok ? "ok" : "error",
+          latencyMs: data.latencyMs,
+          models: data.models,
+          error: data.error,
+        },
+      }));
+    } catch (e) {
+      setServerTest((prev) => ({ ...prev, [server.id]: { state: "error", error: e.message } }));
+    }
   };
 
   // Test one combo member (e.g. "oc/big-pickle" or "ocb-jkt/big-pickle").
@@ -178,33 +247,75 @@ export default function OpenCodeComboCard({ providerId }) {
           {servers.length === 0 && (
             <p className="text-xs text-text-muted">Belum ada server. Tambahkan bridge server dulu.</p>
           )}
-          {servers.map((server, index) => (
-            <div key={server.id} className="grid items-end gap-2 sm:grid-cols-[1fr_1.4fr_1.4fr_auto]">
-              <Input
-                placeholder="Server name"
-                value={server.name}
-                onChange={(e) => updateServer(index, { name: e.target.value })}
-              />
-              <Input
-                placeholder="http://host:4780"
-                value={server.baseUrl}
-                onChange={(e) => updateServer(index, { baseUrl: e.target.value })}
-              />
-              <Input
-                type="password"
-                placeholder={server.hasApiKey ? server.apiKeyMasked : "Bridge API key"}
-                value={server.apiKey}
-                onChange={(e) => updateServer(index, { apiKey: e.target.value })}
-              />
-              <Button variant="ghost" size="sm" icon="delete" title="Remove server" onClick={() => removeServer(index)} />
-            </div>
-          ))}
+          {servers.map((server, index) => {
+            const st = serverTest[server.id];
+            return (
+              <div key={server.id} className="flex flex-col gap-1">
+                <div className="grid items-end gap-2 sm:grid-cols-[1fr_1.4fr_1.4fr_auto_auto]">
+                  <Input
+                    placeholder="Server name"
+                    value={server.name}
+                    onChange={(e) => updateServer(index, { name: e.target.value })}
+                  />
+                  <Input
+                    placeholder="http://host:4780"
+                    value={server.baseUrl}
+                    onChange={(e) => updateServer(index, { baseUrl: e.target.value })}
+                  />
+                  <Input
+                    type="password"
+                    placeholder={server.hasApiKey ? server.apiKeyMasked : "Bridge API key"}
+                    value={server.apiKey}
+                    onChange={(e) => updateServer(index, { apiKey: e.target.value })}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon="science"
+                    loading={st?.state === "testing"}
+                    disabled={st?.state === "testing"}
+                    title="Test server (health + models)"
+                    onClick={() => testServer(server)}
+                  />
+                  <Button variant="ghost" size="sm" icon="delete" title="Remove server" onClick={() => removeServer(index)} />
+                </div>
+                {(st || serverLimit[server.id]) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {st && st.state !== "testing" && (
+                      <span className={`text-[11px] ${st.state === "ok" ? "text-green-600 dark:text-green-400" : "text-red-500"}`}>
+                        {st.state === "ok"
+                          ? `OK · ${st.models} models · ${st.latencyMs}ms`
+                          : `Failed: ${st.error || "unreachable"}`}
+                      </span>
+                    )}
+                    {(() => {
+                      const lim = serverLimit[server.id];
+                      if (!lim) return null;
+                      if (!lim.ok) return <Badge variant="warning" size="sm">{lim.error || "unreachable"}</Badge>;
+                      if (lim.limit?.limited) {
+                        return (
+                          <Badge variant="error" size="sm" icon="schedule">
+                            Limit: {formatResetLabel(lim.limit.resetsAt)}
+                            {lim.limit.remainingSeconds ? ` · ${formatRemaining(lim.limit.remainingSeconds)}` : ""}
+                          </Badge>
+                        );
+                      }
+                      return <Badge variant="success" size="sm">No limit</Badge>;
+                    })()}
+                  </div>
+                )}
+              </div>
+            );
+          })}
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="secondary" icon="add" onClick={addServer}>
               Add server
             </Button>
             <Button size="sm" icon="sync" loading={saving} onClick={() => save(enabled, servers)}>
               Save &amp; Apply
+            </Button>
+            <Button size="sm" variant="secondary" icon="monitor_heart" onClick={() => checkLimits(servers)}>
+              Check limits
             </Button>
             {combo && (
               <Badge variant="success" size="sm">

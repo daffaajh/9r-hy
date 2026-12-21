@@ -197,6 +197,8 @@ New landing page with:
 - New **OpenCode Combo** card with an ON/OFF toggle
 - Manage bridge servers: **name**, **base URL** (`http://` or `https://`), and **bridge API key**
   - Stored keys are masked; leaving the key field empty keeps the stored key
+  - **Test** button per server: probes `<origin>/bridge/health` (public) and `<base>/v1/models` with the key; shows `OK · N models · Xms` or the failure reason (`POST /api/opencode-combo { action: "test" }`)
+  - **Per-server limit badge**: reads each bridge's `/bridge/status` and shows `Limit: HH:MM · 62 mnt` (red) or `No limit` (green); runs on load/save and via the **Check limits** button (`POST /api/opencode-combo { action: "status" }`)
 - On enable / **Save & Apply**:
   - Each server becomes an OpenAI-compatible provider node (`ocb-<slug>` prefix) with an API-key connection
   - The bridge's `/v1/models` is fetched server-side (no CORS) so each server's models are known
@@ -311,6 +313,8 @@ New landing page with:
 - `DELETE /api/providers/[id]/limit-status` - Clear the recorded limit state
 - `GET /api/opencode-combo?provider=<id>` - Read OpenCode Combo config (keys masked)
 - `PUT /api/opencode-combo?provider=<id>` - Save servers, enable/disable and rebuild the managed `OpenCode-Combo`
+- `POST /api/opencode-combo?provider=<id>` (`action: "test"`) - Probe a bridge server (health + authenticated `/v1/models`)
+- `POST /api/opencode-combo?provider=<id>` (`action: "status"`) - Read each bridge's limit state (`/bridge/status`)
 - `POST /api/proxy-pools/auto-fetch` (`auto-farm-toggle`, `auto-farm-run`, `auto-farm-status`) - Manage 1-hour Auto Farm scheduler
 - Client-side `.txt` batch upload posts directly to `POST /api/proxy-pools` with progress tracking & deduplication
 
