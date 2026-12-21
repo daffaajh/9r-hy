@@ -518,14 +518,20 @@ export class OpenCodeExecutor extends BaseExecutor {
   // out on native fetch instead of erroring here.
   async execute(args) {
     let credentials = this.prepareRequestCredentials(args);
-    const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
-      method: options.method,
-      headers: options.headers,
-      body: options.body,
-    }, { signal: options.signal, proxyUrl });
-    // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
-    directFetch.proxyCapable = true;
-    const run = () => super.execute({ ...args, credentials, directFetch });
+    const isBridge = credentials?.providerSpecificData?.opencodeBridge === true
+      && Boolean(credentials?.providerSpecificData?.baseUrlOverride);
+    const directFetch = isBridge
+      ? undefined
+      : Object.assign(
+          (url, options, proxyUrl) => opencodeTlsFetch(url, {
+            method: options.method,
+            headers: options.headers,
+            body: options.body,
+          }, { signal: options.signal, proxyUrl }),
+          // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
+          { proxyCapable: true }
+        );
+    const run = () => super.execute({ ...args, credentials, ...(directFetch ? { directFetch } : {}) });
 
     // The free lane sheds load with 429 "The inference service is overloaded.
     // Please try again later." even after the request passes the TLS gate, and
@@ -565,7 +571,15 @@ export class OpenCodeExecutor extends BaseExecutor {
 
   // Free tier moved from /zen/v1 to /inference/v1 (OpenCode v2); /zen/v1 now
   // answers every free request with 403 FreeTierError.
-  buildUrl(model) {
+  // When routing through an OpenCode Combo bridge connection, honor its baseUrlOverride.
+  buildUrl(model, _stream, _urlIndex = 0, credentials = null) {
+    const overrideUrl = credentials?.providerSpecificData?.baseUrlOverride;
+    if (overrideUrl) {
+      const normalizedBase = String(overrideUrl).replace(/\/(chat\/completions|responses|messages)\/?$/i, "");
+      if (isResponsesModel(model)) return `${normalizedBase}/responses`;
+      if (isMessagesModel(model)) return `${normalizedBase}/messages`;
+      return String(overrideUrl);
+    }
     const base = this.config.baseUrl;
     if (isResponsesModel(model)) return `${base}/inference/v1/responses`;
     if (isMessagesModel(model)) return `${base}/inference/v1/messages`;
@@ -579,6 +593,10 @@ export class OpenCodeExecutor extends BaseExecutor {
 
     const downstreamUa = lower["user-agent"] || "";
     const isOpencodeDownstream = hasValidOpencodeVersion(downstreamUa);
+    const isBridge = credentials?.providerSpecificData?.opencodeBridge === true;
+    const authHeader = isBridge && credentials?.apiKey
+      ? `Bearer ${credentials.apiKey}`
+      : "Bearer public";
 
     const session = credentials?.[SESSION_FIELD] || this.prepareRequestCredentials({ credentials })[SESSION_FIELD];
 
@@ -586,7 +604,7 @@ export class OpenCodeExecutor extends BaseExecutor {
     // x-opencode-session, and rejects any x-opencode-request (v1 only) with 403.
     const headers = {
       "Content-Type": "application/json",
-      "Authorization": "Bearer public",
+      "Authorization": authHeader,
       "User-Agent": isOpencodeDownstream ? downstreamUa : OPENCODE_UA,
       "x-opencode-client": lower["x-opencode-client"] || OPENCODE_CLIENT,
       "x-opencode-session": session,
