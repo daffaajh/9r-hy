@@ -32,6 +32,40 @@ import {
 
 export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
+// 24-hour backoff for connections whose OAuth refresh permanently failed (e.g. 400 access_denied / invalid_grant).
+// Prevents every incoming request and 5-min background tick from retrying dead accounts and causing timeouts.
+const FAILED_REFRESH_BACKOFF_MS = 24 * 60 * 60 * 1000;
+const FAILED_REFRESH_KEY = Symbol.for("9router.failedTokenRefreshMap");
+
+function failedRefreshStore() {
+  if (!globalThis[FAILED_REFRESH_KEY]) globalThis[FAILED_REFRESH_KEY] = new Map();
+  return globalThis[FAILED_REFRESH_KEY];
+}
+
+export function markRefreshBackedOff(connectionId, reason = "refresh_failed", ttlMs = FAILED_REFRESH_BACKOFF_MS) {
+  if (!connectionId) return;
+  failedRefreshStore().set(String(connectionId), {
+    until: Date.now() + ttlMs,
+    reason: String(reason || "refresh_failed").slice(0, 120),
+  });
+}
+
+export function isRefreshBackedOff(connectionId) {
+  if (!connectionId) return false;
+  const entry = failedRefreshStore().get(String(connectionId));
+  if (!entry) return false;
+  if (entry.until <= Date.now()) {
+    failedRefreshStore().delete(String(connectionId));
+    return false;
+  }
+  return true;
+}
+
+export function clearRefreshBackoff(connectionId) {
+  if (!connectionId) return;
+  failedRefreshStore().delete(String(connectionId));
+}
+
 // ─── Re-exports wrapped with local logger ─────────────────────────────────────
 
 export const refreshAccessToken = (provider, refreshToken, credentials) =>
@@ -254,9 +288,15 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
   }
 
   const force = options?.force === true;
+  const ignoreBackoff = options?.ignoreBackoff === true;
 
   // ── 1. Regular access-token expiry ────────────────────────────────────────
   if (force || _shouldRefreshCredentials(provider, creds)) {
+    if (!ignoreBackoff && creds.connectionId && isRefreshBackedOff(creds.connectionId)) {
+      creds._refreshFailed = true;
+      return creds;
+    }
+
     const expiresAt = creds.expiresAt ? new Date(creds.expiresAt).getTime() : null;
     const remaining = expiresAt ? expiresAt - Date.now() : null;
     const refreshLead = _getRefreshLeadMs(provider);
@@ -283,6 +323,7 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
       _refreshProviderCredentials(provider, creds, log)
     );
     if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
+      clearRefreshBackoff(creds.connectionId);
       const mergedCreds = {
         ...newCreds,
         existingProviderSpecificData: creds.providerSpecificData,
@@ -304,6 +345,10 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
 
       // Non-blocking: refresh projectId with the new access token
       _refreshProjectId(provider, creds.connectionId, creds.accessToken);
+    } else if (creds.connectionId) {
+      // Failed all refresh retries -> back off for 24h (once per day) so requests skip straight to healthy accounts
+      markRefreshBackedOff(creds.connectionId, `${provider}_refresh_failed`);
+      creds._refreshFailed = true;
     }
   }
 

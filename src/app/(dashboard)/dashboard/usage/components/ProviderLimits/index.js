@@ -259,9 +259,21 @@ export default function ProviderLimits() {
         if (cancelled) return;
         setAllSummaryConnections(allList);
 
-        // Only fetch connections that are NOT on the current page (current page is already fetched by QuotaTracker)
+        // Only fetch ACTIVE off-page connections that aren't already cached in the last 24h
         const currentPageIds = new Set(connections.map((c) => c.id));
-        const offPage = allList.filter((c) => !currentPageIds.has(c.id) && !quotaDataRef.current[c.id]);
+        const localCache = getQuotaCache();
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const offPage = allList.filter((c) => {
+          if (c.isActive === false) return false;
+          if (currentPageIds.has(c.id) || quotaDataRef.current[c.id]) return false;
+          const cached = localCache?.[c.id];
+          const cachedMs = cached?.cachedAt ? Date.parse(cached.cachedAt) : 0;
+          if (Number.isFinite(cachedMs) && cachedMs > 0 && (Date.now() - cachedMs) < DAY_MS && cached?.quotas) {
+            setAllSummaryQuotas((prev) => ({ ...prev, [c.id]: cached.quotas }));
+            return false;
+          }
+          return true;
+        });
         if (offPage.length === 0) return;
 
         for (const conn of offPage) {
@@ -612,11 +624,11 @@ export default function ProviderLimits() {
         filterQuotaStateByConnections(prev, visibleConnections),
       );
 
-      // Batch visible quota fetches (max 3 concurrent) to avoid saturating browser sockets & server event loop
-      const toFetch = visibleConnections.filter(shouldFetch);
+      // Batch visible quota fetches (max 3 concurrent) — manual Refresh forces fresh fetch for active accounts
+      const toFetch = visibleConnections.filter((conn) => (force || conn.isActive !== false) && shouldFetch(conn));
       for (let i = 0; i < toFetch.length; i += 3) {
         const chunk = toFetch.slice(i, i + 3);
-        await Promise.all(chunk.map((conn) => fetchQuota(conn.id, conn.provider)));
+        await Promise.all(chunk.map((conn) => fetchQuota(conn.id, conn.provider, { force })));
       }
 
       setLastUpdated(new Date());
@@ -633,17 +645,33 @@ export default function ProviderLimits() {
       const visibleConnections = await fetchConnections(page);
       setConnectionsLoading(false);
 
-      // Always fetch fresh quota on mount, no cache display
-      setLoading(buildLoadingState(visibleConnections));
-      setErrors((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
-      setQuotaData((prev) =>
-        filterQuotaStateByConnections(prev, visibleConnections),
-      );
+      // Hydrate from 24-hour local cache immediately so opening Quota Tracker does NOT reload every time.
+      // Only fetch active connections whose cache is missing or older than 24 hours (once per day).
+      const DAY_MS = 24 * 60 * 60 * 1000;
+      const localCache = getQuotaCache();
+      const hydratedQuota = {};
+      const needFetch = [];
 
-      for (let i = 0; i < visibleConnections.length; i += 3) {
-        const chunk = visibleConnections.slice(i, i + 3);
+      for (const conn of visibleConnections) {
+        const entry = localCache?.[conn.id];
+        const cachedMs = entry?.cachedAt ? Date.parse(entry.cachedAt) : 0;
+        const isFresh = Boolean(Number.isFinite(cachedMs) && cachedMs > 0 && (Date.now() - cachedMs) < DAY_MS);
+        if (isFresh) {
+          hydratedQuota[conn.id] = entry;
+        } else if (conn.isActive !== false) {
+          needFetch.push(conn);
+        } else if (entry) {
+          // Disabled connection with older cache: show stale cache without hitting upstream
+          hydratedQuota[conn.id] = entry;
+        }
+      }
+
+      setQuotaData(hydratedQuota);
+      setErrors((prev) => filterQuotaStateByConnections(prev, visibleConnections));
+      setLoading(buildLoadingState(needFetch));
+
+      for (let i = 0; i < needFetch.length; i += 3) {
+        const chunk = needFetch.slice(i, i + 3);
         await Promise.all(chunk.map((conn) => fetchQuota(conn.id, conn.provider)));
       }
       setLastUpdated(new Date());
@@ -655,7 +683,8 @@ export default function ProviderLimits() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const stored = window.localStorage.getItem(AUTO_REFRESH_STORAGE_KEY);
-    setAutoRefresh(stored === null ? true : stored === "true");
+    // Default OFF so Quota Tracker loads once per day instead of polling every 60s
+    setAutoRefresh(stored === "true");
     setHasHydratedAutoRefresh(true);
   }, []);
 

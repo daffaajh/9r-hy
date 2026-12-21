@@ -14,6 +14,16 @@ import {
   recordDeadAccountStrike,
   resetDeadAccountStrikes,
 } from "@/lib/network/connectionAutoCheck.js";
+import { clearRefreshBackoff, isRefreshBackedOff, markRefreshBackedOff } from "@/sse/services/tokenRefresh.js";
+
+// Server-side 24h quota cache per connectionId (load once per day unless force=1 manual refresh)
+const USAGE_QUOTA_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const USAGE_QUOTA_CACHE_KEY = Symbol.for("9router.usageQuotaCache");
+
+function usageQuotaCache() {
+  if (!globalThis[USAGE_QUOTA_CACHE_KEY]) globalThis[USAGE_QUOTA_CACHE_KEY] = new Map();
+  return globalThis[USAGE_QUOTA_CACHE_KEY];
+}
 import { guardKiroZeroCredit } from "@/lib/network/kiroCreditGuard.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
@@ -151,6 +161,34 @@ export async function GET(request, { params }) {
       return Response.json({ error: "Connection not found" }, { status: 404 });
     }
 
+    const cache = usageQuotaCache();
+    const cachedEntry = cache.get(connectionId);
+    if (force) {
+      clearRefreshBackoff(connectionId);
+    } else {
+      // Serve 24h cached quota immediately (once-per-day load)
+      if (cachedEntry && (Date.now() - cachedEntry.ts) < USAGE_QUOTA_CACHE_TTL_MS) {
+        return Response.json({ ...cachedEntry.data, cached: true, cachedAt: new Date(cachedEntry.ts).toISOString() });
+      }
+      // Never hit upstream or refresh tokens for disabled connections unless manually forced
+      if (connection.isActive === false) {
+        return Response.json(
+          cachedEntry?.data || {
+            message: connection.lastError || "Connection is disabled",
+            disabled: true,
+          }
+        );
+      }
+      // Skip connections already backed off for 24h after failed refresh
+      if (isRefreshBackedOff(connectionId)) {
+        return Response.json(
+          cachedEntry?.data || {
+            message: connection.lastError || "Token refresh failed (paused 24h — click Refresh to retry)",
+          }
+        );
+      }
+    }
+
     // Allow OAuth connections, plus whitelisted apikey providers (glm/minimax/kiro/...)
     // Kiro's headless api-key flow persists authType "api_key" (underscore) while
     // generic apikey providers persist "apikey" — accept both spellings here.
@@ -183,6 +221,7 @@ export async function GET(request, { params }) {
         connection = result.connection;
       } catch (refreshError) {
         console.error("[Usage API] Credential refresh failed:", refreshError);
+        markRefreshBackedOff(connectionId, refreshError?.message || "usage_refresh_failed");
         if (isPermanentAccountFailure(refreshError?.message)) {
           await recordDeadAccountStrike(connection, refreshError.message).catch(() => {});
         }
@@ -252,6 +291,7 @@ export async function GET(request, { params }) {
       }
     }
 
+    cache.set(connectionId, { ts: Date.now(), data: usage });
     return Response.json(usage);
   } catch (error) {
     const provider = connection?.provider ?? "unknown";

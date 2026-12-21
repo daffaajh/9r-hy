@@ -24,7 +24,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
-import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { updateProviderCredentials, checkAndRefreshToken, markRefreshBackedOff, isRefreshBackedOff } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
@@ -366,9 +366,24 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return lastResponse || errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
+    // Fast-skip connections already known to have a dead/revoked token (24h backoff) in 0ms
+    if (credentials.connectionId && credentials.connectionId !== "noauth" && isRefreshBackedOff(credentials.connectionId)) {
+      excludeConnectionIds.add(credentials.connectionId);
+      continue;
+    }
+
     // Account selection shown in the unified "▶" line (acc:...)
     triedAnyInRound = true;
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+
+    // If token refresh just failed (dead/revoked account), skip upstream call immediately and move to next healthy account
+    if (refreshedCredentials?._refreshFailed && credentials.connectionId && credentials.connectionId !== "noauth") {
+      log.warn("FALLBACK", `⏭️ ACC:${credentials.connectionName} token refresh failed (24h backoff) → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = "Token refresh failed (24h backoff)";
+      lastStatus = HTTP_STATUS.UNAUTHORIZED;
+      continue;
+    }
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
     if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
@@ -529,6 +544,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     } else {
       await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs).catch(() => {});
+    }
+
+    // Record 24h backoff when upstream rejects the bearer token as invalid/revoked so dead accounts
+    // aren't retried every 120s while healthy accounts are available.
+    const errLower = String(result.error || "").toLowerCase();
+    if (
+      credentials.connectionId &&
+      credentials.connectionId !== "noauth" &&
+      (Number(result.status) === 401 || Number(result.status) === 403) &&
+      (errLower.includes("bearer token") || errLower.includes("access_denied") || errLower.includes("invalid_grant") || errLower.includes("invalid_api_key") || errLower.includes("token is invalid"))
+    ) {
+      markRefreshBackedOff(credentials.connectionId, `http_${result.status}_invalid_token`);
     }
 
     log.warn("FALLBACK", `⇄ [R${round}/${maxRounds}] ACC:${credentials.connectionName} FAILED (${result.status}) → NEXT ACCOUNT`);
