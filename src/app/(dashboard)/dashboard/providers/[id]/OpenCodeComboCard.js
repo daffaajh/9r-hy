@@ -55,6 +55,8 @@ export default function OpenCodeComboCard({ providerId }) {
   const [serverTest, setServerTest] = useState({});
   const [testingAllServers, setTestingAllServers] = useState(false);
   const [serverLimit, setServerLimit] = useState({});
+  const [selectedModels, setSelectedModels] = useState({});
+  const [bulkRunning, setBulkRunning] = useState(false);
   const [combo, setCombo] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -243,6 +245,49 @@ export default function OpenCodeComboCard({ providerId }) {
     }
   };
 
+  const selectedGroups = modelGroups.filter((group) => selectedModels[group.id]);
+
+  const toggleModelSelection = (id) => {
+    setSelectedModels((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const selectAllModels = () => {
+    setSelectedModels(Object.fromEntries(modelGroups.map((group) => [group.id, true])));
+  };
+
+  const clearModelSelection = () => setSelectedModels({});
+
+  // Test Run All System: test every selected model on 9r AND every bridge server.
+  const runAllSystem = async () => {
+    if (bulkRunning || selectedGroups.length === 0) return;
+    setBulkRunning(true);
+    try {
+      for (const group of selectedGroups) {
+        for (const member of group.members) {
+          await testMember(member.model);
+        }
+      }
+    } finally {
+      setBulkRunning(false);
+    }
+  };
+
+  // Counts 9r and every server together: ok / total members of the selection.
+  const systemSummary = (() => {
+    let total = 0;
+    let done = 0;
+    let ok = 0;
+    for (const group of selectedGroups) {
+      for (const member of group.members) {
+        total += 1;
+        const st = modelTest[member.model];
+        if (st && st.state !== "testing") done += 1;
+        if (st?.state === "ok") ok += 1;
+      }
+    }
+    return { total, done, ok };
+  })();
+
   const removeModelGroup = async (group) => {
     if (typeof window !== "undefined" && !window.confirm(
       `Hapus ${group.id} dari OpenCode-Combo? Request untuk model ini tidak akan dilayani combo.`
@@ -406,12 +451,49 @@ export default function OpenCodeComboCard({ providerId }) {
                 Klik chip untuk test per server. Model yang dihapus tidak dilayani combo.
               </p>
             </div>
+            {modelGroups.length > 0 && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <Button size="xs" variant="secondary" icon="checklist" onClick={selectAllModels}>
+                  Select all
+                </Button>
+                <Button size="xs" variant="secondary" icon="clear_all" onClick={clearModelSelection}>
+                  Clear
+                </Button>
+                <Button
+                  size="xs"
+                  icon="play_arrow"
+                  loading={bulkRunning}
+                  disabled={selectedGroups.length === 0}
+                  onClick={runAllSystem}
+                >
+                  Test Run All System ({selectedGroups.length})
+                </Button>
+                {systemSummary.total > 0 && (
+                  <Badge
+                    size="sm"
+                    variant={
+                      systemSummary.done === systemSummary.total
+                        ? (systemSummary.ok === systemSummary.total ? "success" : "error")
+                        : "warning"
+                    }
+                  >
+                    {systemSummary.ok}/{systemSummary.total} ok · {systemSummary.done}/{systemSummary.total} tested
+                  </Badge>
+                )}
+              </div>
+            )}
             {modelGroups.length === 0 ? (
               <p className="text-xs text-text-muted">Belum ada model di combo. Save &amp; Apply untuk mengisi.</p>
             ) : (
               <div className="flex flex-col gap-1.5">
                 {modelGroups.map((group) => (
                   <div key={group.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border px-2.5 py-1.5">
+                    <input
+                      type="checkbox"
+                      checked={!!selectedModels[group.id]}
+                      onChange={() => toggleModelSelection(group.id)}
+                      title="Select for Test Run All System"
+                    />
                     <span className="min-w-0 flex-1 truncate text-xs font-medium" title={group.id}>
                       {group.id}
                     </span>

@@ -183,6 +183,8 @@ New landing page with:
 - **SQLite** (`data/bridge.sqlite`, WAL): `api_keys`, `upstream_limits`, `model_cache`, `request_log`
 - **Limit tracking per server**: upstream `429` + `Retry-After` is recorded; `GET /bridge/status` shows `resetsAt` / remaining; `LIMIT_GATE=true` fast-fails `429` while limited; `DELETE /bridge/limit` clears it
 - CLI-mode headers: `x-opencode-client: cli`, OpenCode user-agent, `x-opencode-session`
+- Full OpenCode request shaping ported from 9r: `src/fingerprint.js` (exact `read`/`shell` definitions, concealment of tool names containing `terminal`, dedupe, `tool_choice` retarget, history alias, `<env>` marker), plus prompt-caching hints (`prompt_cache_key`, `stream_options.include_usage`, `cache_control`), a `reasoning_content` echo, forced `stream: true` + `Accept: text/event-stream`, and a 429 retry with session re-mint
+- **Tested after the port (2026-12-21): still `429`** with `Retry-After` ≈ 4187s. 9r's own wreq-js TLS client also answered 429 from the same machine, so the remaining gate looks like upstream quota/session attestation rather than TLS or body shape. Stop probing for ~1 hour: `Retry-After` keeps sliding with each attempt
 - Console on boot prints only: bridge name, listen address, **IPv4 addresses** (like a VPS panel shows), and the **API key**; the same `ipv4` list is in `GET /bridge/status`
 - Error responses follow the default OpenAI/OpenCode shape and never mention the bridge: `{"error":{"message":"Invalid API key",...}}`, `{"type":"error","error":{"type":"RateLimitError","message":"Rate limit reached. Retry after Ns."}}`
 - Upstream `429` bodies are normalized too (upstream limit wording/type is replaced with `RateLimitError`, keeping status and `Retry-After`)
@@ -209,6 +211,7 @@ New landing page with:
   - Each model in the managed combo is listed with its members per server (`9r`, bridge names) as chips
   - Click a chip to test that member (`POST /api/models/test`), or **Test** to test every member of the model; the dot turns 🟢 ok / 🔴 error / 🟡 testing and shows latency
   - Delete (×) removes the model from the combo: it is stored in `excludedModels` (settings) and never re-added on Save & Apply; restore it from the "Dihapus dari combo" chips
+  - **Test Run All System**: tick models (Select all / Clear) and run them all; every member (9r + each bridge server) is tested sequentially and the summary counts them together, e.g. `4/6 ok · 6/6 tested`
   - Note: `oc/<model>` falls back transparently through the bridge connections; the managed combo is still available when a client calls `OpenCode-Combo` directly
 - **Transparent fallback (route stays `oc/<model>`)**
   - Each bridge server is also registered as an extra account of the OpenCode provider itself (`providerSpecificData.opencodeBridge: true`, `baseUrlOverride: <bridge>/v1/chat/completions`)
@@ -219,7 +222,7 @@ New landing page with:
 
 **Backup coverage:** `/api/backup` uses `exportDb()`, which already includes the combo (`combos` table), bridge nodes (`providerNodes`), bridge API keys (`providerConnections`) and the card config (`settings.opencodeCombo`). Restore (`/api/backup/restore` → `importDb`) restores all of them, so the OpenCode Combo survives backup/restore.
 
-  > **Tested 2026-12-21:** OpenCode Free returned `429 FreeUsageLimitError` even through 6+ different public proxy IPs (direct request also 429; `/zen/v1/models` stays 200). The free limit is **account/global, not IP-based**, so proxy rotation cannot bypass it. Anti-limit still helps providers whose limits are per-IP.
+  > **Tested 2026-12-21:** OpenCode Free returned `429 FreeUsageLimitError` even through 6+ different public proxy IPs (direct request also 429; `/zen/v1/models` stays 200). Also tested with 9r's own `wreq-js` TLS client (BoringSSL cipher list, `opencodeTlsClient.js`) → still `429`, `Retry-After` ≈ 1 hour. So the limit is upstream quota/account-based, not IP- or TLS-fingerprint-only. Proxy rotation cannot bypass it. Anti-limit still helps providers whose limits are per-IP.
 
 ---
 
