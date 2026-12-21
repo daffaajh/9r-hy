@@ -128,68 +128,6 @@ export default function SettingsPage() {
     }
   };
 
-  const handleDeleteLocalBackup = async (filename) => {
-    setDeletingBackup(filename);
-    try {
-      const res = await fetch("/api/backup/auto", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "delete", filename }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.ok) {
-        if (Array.isArray(data.localBackups)) setLocalBackups(data.localBackups);
-        notify.success(`Deleted ${filename}`);
-      } else {
-        notify.error(data.error || "Failed to delete backup");
-      }
-    } catch {
-      notify.error("Failed to delete backup");
-    } finally {
-      setDeletingBackup(null);
-    }
-  };
-
-  const handleDeleteAllLocalBackups = async () => {
-    if (typeof window !== "undefined" && !window.confirm("Hapus semua file backup lokal?")) return;
-    setAutoBackupBusy(true);
-    try {
-      const res = await fetch("/api/backup/auto", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "delete-all" }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.ok) {
-        setLocalBackups([]);
-        notify.success(`Deleted ${data.removed || 0} local backup(s)`);
-      }
-    } finally {
-      setAutoBackupBusy(false);
-    }
-  };
-
-  const handleSendLocalBackupToDiscord = async (filename) => {
-    setSendingBackupFile(filename);
-    try {
-      const res = await fetch("/api/backup/auto", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "send-file", filename }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.ok) {
-        notify.success(`Sent ${filename} to Discord!`);
-      } else {
-        notify.error(data.discord?.error || data.error || "Failed to send to Discord");
-      }
-    } catch {
-      notify.error("Failed to send to Discord");
-    } finally {
-      setSendingBackupFile(null);
-    }
-  };
-
   const handleRunAutoBackupNow = async (sendToDiscord = true) => {
     setAutoBackupBusy(true);
     try {
