@@ -1,16 +1,26 @@
 import { NextResponse } from "next/server";
 import { getCombos, createCombo, getComboByName } from "@/lib/localDb";
+import { getComboAvailableModels } from "@/lib/comboAvailableModels";
 
 export const dynamic = "force-dynamic";
 
 // Validate combo name: only a-z, A-Z, 0-9, -, _
 const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
 
-// GET /api/combos - Get all combos
+// GET /api/combos - Get all combos plus the provider/model options the Combo
+// pickers may use. Built from active connections (API key + OAuth) merged with
+// the shared model catalog and custom models, so a connected provider is never
+// missing from the picker just because it is absent from a UI category map.
 export async function GET() {
   try {
-    const combos = await getCombos();
-    return NextResponse.json({ combos });
+    const [combos, availableModels] = await Promise.all([
+      getCombos(),
+      getComboAvailableModels().catch((error) => {
+        console.log("Error building combo available models:", error);
+        return [];
+      }),
+    ]);
+    return NextResponse.json({ combos, availableModels });
   } catch (error) {
     console.log("Error fetching combos:", error);
     return NextResponse.json({ error: "Failed to fetch combos" }, { status: 500 });

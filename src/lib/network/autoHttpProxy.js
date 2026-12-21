@@ -578,6 +578,11 @@ export async function runAutoHttpProxyCycle({
   if (globalThis._autoHttpProxyInFlight) {
     return globalThis._autoHttpProxyInFlight;
   }
+  // Shared farm lock: let the background auto farm cycle finish first.
+  if (globalThis._autoFarmInFlight) {
+    console.log("[ProxyFarm] Skipped: auto farm cycle is running");
+    return { ok: false, skipped: true, reason: "auto farm running" };
+  }
 
   const task = (async () => {
     try {
@@ -796,6 +801,11 @@ export async function runAutoHttpProxyCycle({
 export async function farmProxies({ targetCount = 8, maxCandidates = 100, onlySources = null } = {}) {
   if (globalThis._autoHttpProxyInFlight) {
     return globalThis._autoHttpProxyInFlight;
+  }
+  // Shared farm lock: let the background auto farm cycle finish first.
+  if (globalThis._autoFarmInFlight) {
+    console.log("[ProxyFarm] Skipped: auto farm cycle is running");
+    return { ok: false, skipped: true, reason: "auto farm running" };
   }
 
   const task = (async () => {
@@ -1470,9 +1480,92 @@ export async function healDeadProxyForConnection(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Automatic OAuth Login Proxy (pick unused green proxy -> route login -> bind 1:1)
-// ---------------------------------------------------------------------------
+/**
+ * Anti-limit proxy rotation: when a connection is rate-limited (429/403/503),
+ * move it to another working proxy pool without deleting the previous one
+ * (it may only be rate-limited, not dead). The old pool goes back to standby.
+ */
+export async function rotateProxyForConnection(connectionId, { reason = "" } = {}) {
+  if (!connectionId || connectionId === "noauth") {
+    return { rotated: false, reason: "invalid_connection" };
+  }
+
+  const prev = healProxyMutex;
+  let release;
+  healProxyMutex = new Promise((r) => { release = r; });
+
+  try {
+    await prev;
+
+    const conn = await getProviderConnectionById(connectionId);
+    if (!conn) return { rotated: false, reason: "connection_not_found" };
+
+    const currentPoolId = conn?.providerSpecificData?.proxyPoolId || null;
+
+    const [allPools, allConns] = await Promise.all([
+      getProxyPools().catch(() => []),
+      getProviderConnections().catch(() => []),
+    ]);
+
+    const inUse = new Set(
+      allConns
+        .filter((c) => c.id !== connectionId)
+        .map((c) => c?.providerSpecificData?.proxyPoolId)
+        .filter(Boolean)
+    );
+
+    const candidates = allPools
+      .filter((p) => p.type === "http" && p.proxyUrl && p.isActive !== false && p.id !== currentPoolId && !inUse.has(p.id))
+      .sort((a, b) => (Number(a.elapsedMs) || 999999) - (Number(b.elapsedMs) || 999999));
+
+    for (const candidate of candidates.slice(0, 8)) {
+      const test = await testProxyForRevalidation(candidate.proxyUrl, 5000);
+      if (!test?.ok) {
+        await deleteProxyPool(candidate.id).catch(() => {});
+        continue;
+      }
+
+      // Release the previous pool back to standby instead of deleting it.
+      if (currentPoolId && currentPoolId !== "__none__") {
+        await updateProxyPool(currentPoolId, {
+          usageState: "unused",
+          boundConnectionId: null,
+          boundConnectionLabel: null,
+        }).catch(() => {});
+      }
+
+      const prevSpecific = { ...(conn.providerSpecificData || {}) };
+      await updateProviderConnection(connectionId, {
+        providerSpecificData: { ...prevSpecific, proxyPoolId: candidate.id, strictProxy: true },
+      });
+      await updateProxyPool(candidate.id, {
+        usageState: "used",
+        boundConnectionId: connectionId,
+        boundConnectionLabel: connLabel(conn),
+        isActive: true,
+        testStatus: "active",
+        lastTestedAt: new Date().toISOString(),
+        lastError: null,
+        elapsedMs: test.elapsedMs || candidate.elapsedMs || null,
+        strictProxy: true,
+      }).catch(() => {});
+
+      console.log(
+        `[AntiLimit] ${connLabel(conn)}: rotated ${currentPoolId || "none"} → ${candidate.proxyUrl} | reason=${String(reason).slice(0, 60)}`
+      );
+      return {
+        rotated: true,
+        previousPoolId: currentPoolId,
+        newPoolId: candidate.id,
+        newProxyUrl: candidate.proxyUrl,
+      };
+    }
+
+    return { rotated: false, reason: "no_working_proxy" };
+  } finally {
+    release();
+  }
+}
 const OAUTH_PROXY_RESERVATION_TTL_MS = 15 * 60 * 1000;
 
 function getOAuthProxyReservations() {
@@ -1801,6 +1894,16 @@ export async function bindProxyPoolToOAuthConnection(connection, selection, flow
 // ---------------------------------------------------------------------------
 
 const AUTO_FARM_DEFAULT_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+const AUTO_FARM_MIN_PROXIES = 100;
+const AUTO_FARM_MAX_PROXIES = 10000;
+const AUTO_FARM_REVALIDATE_CONCURRENCY = 5; // low concurrency: test standby proxies one-by-one
+const AUTO_FARM_SCHEDULER_POLL_MS = 60 * 1000; // poll so setting changes take effect quickly
+
+function clampAutoFarmTarget(value) {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n)) return 500;
+  return Math.max(AUTO_FARM_MIN_PROXIES, Math.min(AUTO_FARM_MAX_PROXIES, n));
+}
 
 function defaultAutoFarmState() {
   return {
@@ -1809,8 +1912,10 @@ function defaultAutoFarmState() {
     startedAt: null,
     finishedAt: null,
     totalProxies: 0,
+    testedProxies: 0,
     validProxies: 0,
     deadProxies: 0,
+    removedProxies: 0,
     farmedProxies: 0,
     targetProxies: 0,
     elapsedSeconds: 0,
@@ -1856,27 +1961,29 @@ async function testProxyForRevalidation(proxyUrl, timeoutMs = 5000) {
 }
 
 /**
- * Revalidate existing proxies and farm new ones to reach target count
- * 
- * Flow:
- * 1. Get all existing HTTP proxies
- * 2. Test each proxy (concurrently with batch)
- * 3. Mark/delete dead proxies
- * 4. Calculate how many new proxies needed
- * 5. Farm new proxies to reach target
- * 6. Validate new proxies
- * 7. Save valid ones
+ * Background Auto Farm cycle (runs every intervalHours, default 1 hour):
+ * 1. Load all HTTP proxy pools; split into IN-USE (bound to a connection) and STANDBY (unused).
+ * 2. Live-test only STANDBY proxies, one-by-one with low concurrency (5).
+ * 3. Permanently delete failed standby proxies. IN-USE proxies are never tested or deleted.
+ * 4. deficit = target - (in-use + valid standby).
+ * 5. Farm fresh proxies in batches until the deficit is filled; save them as unused standby.
+ * 6. Record last/next run times so the scheduler cycles continuously.
  */
 export async function revalidateAndFarm() {
   // Prevent concurrent runs
   if (globalThis._autoFarmInFlight) {
     return globalThis._autoFarmInFlight;
   }
+  // Shared farm lock: never overlap with a manual farm/apply cycle.
+  if (globalThis._autoHttpProxyInFlight) {
+    console.log("[AutoFarm] Skipped: a manual proxy farm cycle is running");
+    return { ok: false, skipped: true, reason: "manual proxy farm running" };
+  }
 
   const task = (async () => {
     try {
       const settings = await getSettings();
-      const maxProxies = Math.max(100, Math.min(2000, Number(settings?.autoFarmMaxProxies) || 500));
+      const maxProxies = clampAutoFarmTarget(settings?.autoFarmMaxProxies);
 
       updateAutoFarmState({
         running: true,
@@ -1884,48 +1991,67 @@ export async function revalidateAndFarm() {
         startedAt: Date.now(),
         finishedAt: null,
         totalProxies: 0,
+        testedProxies: 0,
         validProxies: 0,
         deadProxies: 0,
+        removedProxies: 0,
         farmedProxies: 0,
         targetProxies: maxProxies,
         lastResult: null,
         error: null,
       });
 
-      // Step 1: Get all existing HTTP proxy pools
-      const allPools = await getProxyPools().catch(() => []);
-      const httpProxies = allPools.filter(
-        (p) => p.type === "http" && p.proxyUrl && p.isActive !== false
-      );
+      // Step 1: Load pools + connections. A proxy bound to a connection (or flagged
+      // "used") is IN USE and must NEVER be health-checked or deleted here.
+      const [allPools, allConnections] = await Promise.all([
+        getProxyPools().catch(() => []),
+        getProviderConnections().catch(() => []),
+      ]);
+
+      const inUsePoolIds = new Set();
+      for (const conn of allConnections) {
+        const pid = conn?.providerSpecificData?.proxyPoolId;
+        if (pid) inUsePoolIds.add(pid);
+      }
+      for (const pool of allPools) {
+        if (pool.usageState === "used" || pool.boundConnectionId) inUsePoolIds.add(pool.id);
+      }
+
+      const httpPools = allPools.filter((p) => p.type === "http" && p.proxyUrl);
+      const boundPools = httpPools.filter((p) => inUsePoolIds.has(p.id));
+      const standbyPools = httpPools.filter((p) => !inUsePoolIds.has(p.id));
 
       updateAutoFarmState({
         phase: "revalidating",
-        totalProxies: httpProxies.length,
+        totalProxies: standbyPools.length,
+        // In-use proxies count toward the target but are skipped from testing.
+        validProxies: boundPools.length,
       });
 
-      console.log(`[AutoFarm] Starting revalidation of ${httpProxies.length} existing HTTP proxies`);
+      console.log(
+        `[AutoFarm] Revalidating ${standbyPools.length} standby proxies (skipping ${boundPools.length} in-use), target=${maxProxies}`
+      );
 
-      // Step 2: Test all existing proxies in batches
-      const REVALIDATE_BATCH_SIZE = 15;
+      // Step 2: Test standby proxies one-by-one with low concurrency.
       const REVALIDATE_TIMEOUT_MS = 5000;
-      let validCount = 0;
+      let cursor = 0;
+      let validStandby = 0;
       let deadCount = 0;
+      let testedCount = 0;
       const deadPoolIds = [];
 
-      for (let i = 0; i < httpProxies.length; i += REVALIDATE_BATCH_SIZE) {
-        const batch = httpProxies.slice(i, i + REVALIDATE_BATCH_SIZE);
-        
-        const results = await Promise.all(
-          batch.map(async (proxy) => {
-            const result = await testProxyForRevalidation(proxy.proxyUrl, REVALIDATE_TIMEOUT_MS);
-            return { proxy, result };
-          })
-        );
-
-        for (const { proxy, result } of results) {
+      const worker = async () => {
+        while (cursor < standbyPools.length) {
+          const proxy = standbyPools[cursor++];
+          if (!proxy) break;
+          let result = await testProxyForRevalidation(proxy.proxyUrl, REVALIDATE_TIMEOUT_MS);
+          if (!result?.ok) {
+            // One retry: a single network blip must not condemn a standby proxy.
+            result = await testProxyForRevalidation(proxy.proxyUrl, REVALIDATE_TIMEOUT_MS);
+          }
+          testedCount += 1;
           if (result?.ok) {
-            validCount++;
-            // Update proxy with fresh test status
+            validStandby += 1;
             await updateProxyPool(proxy.id, {
               testStatus: "active",
               isActive: true,
@@ -1934,48 +2060,47 @@ export async function revalidateAndFarm() {
               lastError: null,
             }).catch(() => {});
           } else {
-            deadCount++;
+            deadCount += 1;
             deadPoolIds.push(proxy.id);
-            // Mark as dead (don't delete yet, will delete in batch)
-            await updateProxyPool(proxy.id, {
-              testStatus: "error",
-              isActive: false,
-              lastTestedAt: new Date().toISOString(),
-              lastError: result?.error || "Revalidation failed",
-            }).catch(() => {});
           }
+          updateAutoFarmState({
+            testedProxies: testedCount,
+            validProxies: boundPools.length + validStandby,
+            deadProxies: deadCount,
+          });
         }
-
-        updateAutoFarmState({
-          validProxies: validCount,
-          deadProxies: deadCount,
-        });
-      }
-
-      console.log(`[AutoFarm] Revalidation complete: ${validCount} valid, ${deadCount} dead`);
-
-      // Step 3: Delete dead proxies that are not bound to any connection
-      const allConnections = await getProviderConnections().catch(() => []);
-      const boundPoolIds = new Set(
-        allConnections
-          .map((c) => c?.providerSpecificData?.proxyPoolId)
-          .filter(Boolean)
+      };
+      await Promise.all(
+        Array.from(
+          { length: Math.min(AUTO_FARM_REVALIDATE_CONCURRENCY, standbyPools.length) },
+          worker
+        )
       );
 
+      console.log(
+        `[AutoFarm] Revalidation complete: ${validStandby} valid standby, ${deadCount} dead, ${boundPools.length} in-use skipped`
+      );
+
+      // Step 3: Permanently delete failed standby proxies (never touch in-use ones).
+      // Guard with a direct-connectivity probe: if the machine itself is offline,
+      // every test fails and we must not wipe the whole standby pool.
       let deletedDeadCount = 0;
-      for (const poolId of deadPoolIds) {
-        // Don't delete if it's bound to a connection (might need replacement first)
-        if (!boundPoolIds.has(poolId)) {
-          await deleteProxyPool(poolId).catch(() => {});
-          deletedDeadCount++;
-        }
+      const internetUp = deadPoolIds.length === 0 ? true : await hasDirectInternetConnectivity();
+      if (!internetUp) {
+        console.warn("[AutoFarm] No direct internet connectivity; skipping deletion of dead standby proxies this cycle");
       }
+      for (const poolId of deadPoolIds) {
+        if (!internetUp) break;
+        if (inUsePoolIds.has(poolId)) continue;
+        const ok = await deleteProxyPool(poolId).catch(() => false);
+        if (ok) deletedDeadCount += 1;
+      }
+      updateAutoFarmState({ removedProxies: deletedDeadCount });
+      console.log(`[AutoFarm] Deleted ${deletedDeadCount} dead standby proxies`);
 
-      console.log(`[AutoFarm] Deleted ${deletedDeadCount} unbound dead proxies`);
-
-      // Step 4: Calculate how many new proxies we need
-      const currentValidCount = validCount;
-      const deficit = Math.max(0, maxProxies - currentValidCount);
+      // Step 4: Deficit is measured against total active proxies (in-use + valid standby).
+      const activeCount = boundPools.length + validStandby;
+      const deficit = Math.max(0, maxProxies - activeCount);
 
       let farmedCount = 0;
 
@@ -1987,18 +2112,19 @@ export async function revalidateAndFarm() {
 
         console.log(`[AutoFarm] Farming ${deficit} new proxies to reach target of ${maxProxies}`);
 
-        // Step 5: Farm new proxies in batches
+        // Step 5: Farm new proxies in batches. Exclude every existing URL (including
+        // in-use ones) so we never create a duplicate bound proxy.
         const FARM_BATCH_SIZE = 50;
         const MAX_CANDIDATES_MULTIPLIER = 8;
         const excludeUrls = new Set(
-          httpProxies
+          httpPools
             .filter((p) => !deadPoolIds.includes(p.id))
             .map((p) => String(p.proxyUrl || "").trim().toLowerCase())
         );
 
         let remainingToFarm = deficit;
         let farmAttempts = 0;
-        const MAX_FARM_ATTEMPTS = Math.ceil(deficit / 10) + 3; // Max attempts based on deficit
+        const MAX_FARM_ATTEMPTS = Math.ceil(deficit / 10) + 5; // extra headroom for low-yield sources
 
         while (remainingToFarm > 0 && farmAttempts < MAX_FARM_ATTEMPTS) {
           farmAttempts++;
@@ -2058,24 +2184,27 @@ export async function revalidateAndFarm() {
         }
       }
 
-      // Step 6: Update last run time and schedule next run
+      // Step 6: Record the run and compute the next due time.
       const now = new Date();
-      const intervalHours = Math.max(1, Math.min(24, Number(settings?.autoFarmIntervalHours) || 1));
-      const nextRunAt = new Date(now.getTime() + intervalHours * 60 * 60 * 1000);
+      const intervalHours = Math.max(1, Number(settings?.autoFarmIntervalHours) || 1);
+      const nextRunAt = new Date(now.getTime() + intervalHours * AUTO_FARM_DEFAULT_INTERVAL_MS);
 
       await updateSettings({
         autoFarmLastRunAt: now.toISOString(),
         autoFarmNextRunAt: nextRunAt.toISOString(),
       });
 
+      const finalCount = activeCount + farmedCount;
       const result = {
         ok: true,
-        totalProxies: httpProxies.length,
-        validProxies: validCount,
+        totalProxies: standbyPools.length,
+        skippedInUse: boundPools.length,
+        testedProxies: testedCount,
+        validProxies: activeCount,
         deadProxies: deadCount,
         deletedProxies: deletedDeadCount,
         farmedProxies: farmedCount,
-        finalCount: validCount + farmedCount,
+        finalCount,
         targetProxies: maxProxies,
         nextRunAt: nextRunAt.toISOString(),
       };
@@ -2084,10 +2213,20 @@ export async function revalidateAndFarm() {
         running: false,
         phase: "done",
         finishedAt: Date.now(),
+        testedProxies: testedCount,
+        validProxies: activeCount,
+        deadProxies: deadCount,
+        removedProxies: deletedDeadCount,
+        farmedProxies: farmedCount,
         lastResult: result,
       });
+      // findActiveHttpProxies flips the shared farm-progress state to "running";
+      // clear it so manual farm / toggle buttons are never stuck afterwards.
+      updateFarmState({ running: false, phase: "done" });
 
-      console.log(`[AutoFarm] Complete: ${validCount} valid + ${farmedCount} farmed = ${validCount + farmedCount} total proxies`);
+      console.log(
+        `[AutoFarm] Complete: ${boundPools.length} in-use + ${validStandby} valid standby + ${farmedCount} farmed = ${finalCount}/${maxProxies} proxies`
+      );
       return result;
 
     } catch (err) {
@@ -2103,6 +2242,7 @@ export async function revalidateAndFarm() {
         error: err?.message || "Auto farm failed",
         lastResult: errorResult,
       });
+      updateFarmState({ running: false, phase: "error" });
 
       console.error("[AutoFarm] Error:", err?.message || err);
       throw err;
@@ -2122,30 +2262,19 @@ export async function revalidateAndFarm() {
  * Runs every X hours based on settings (default 1 hour)
  */
 export function startAutoFarmScheduler() {
-  if (globalThis._autoFarmTimer) {
-    // Already running, clear existing timer
-    clearInterval(globalThis._autoFarmTimer);
-  }
+  if (globalThis._autoFarmTimer) return; // idempotent: background worker already running
 
   const tick = async () => {
     try {
       const settings = await getSettings();
-      
-      // Check if auto farm is enabled
-      if (!settings?.autoFarmEnabled) {
-        return;
-      }
+      if (!settings?.autoFarmEnabled) return;
+      if (getAutoFarmProgress().running) return;
 
-      // Check if already running
-      if (getAutoFarmProgress().running) {
-        console.log("[AutoFarm] Already running, skipping this tick");
-        return;
-      }
-
-      // Check if we're due for a run
       const lastRunMs = settings.autoFarmLastRunAt ? Date.parse(settings.autoFarmLastRunAt) : 0;
-      const intervalMs = Math.max(1, Number(settings?.autoFarmIntervalHours) || 1) * 60 * 60 * 1000;
-      const dueForRun = !Number.isFinite(lastRunMs) || lastRunMs <= 0 || (Date.now() - lastRunMs >= intervalMs);
+      const intervalMs =
+        Math.max(1, Number(settings?.autoFarmIntervalHours) || 1) * AUTO_FARM_DEFAULT_INTERVAL_MS;
+      const dueForRun =
+        !Number.isFinite(lastRunMs) || lastRunMs <= 0 || Date.now() - lastRunMs >= intervalMs;
 
       if (dueForRun) {
         console.log("[AutoFarm] Starting scheduled auto farm cycle");
@@ -2156,16 +2285,17 @@ export function startAutoFarmScheduler() {
     }
   };
 
-  // Stagger initial check 60s after boot
+  // Background worker: stagger the first check so the dashboard responds at boot.
   const bootTimer = setTimeout(tick, 60 * 1000);
   if (bootTimer.unref) bootTimer.unref();
 
-  // Run every 5 minutes to check if it's time for a farm cycle
-  const CHECK_INTERVAL_MS = 5 * 60 * 1000;
-  globalThis._autoFarmTimer = setInterval(tick, CHECK_INTERVAL_MS);
+  // Cheap 1-minute poll so enabled/interval changes take effect quickly; the real
+  // revalidate + farm cycle only fires once per configured hour. Both timers are
+  // unref'd so they never block requests or keep the process alive.
+  globalThis._autoFarmTimer = setInterval(tick, AUTO_FARM_SCHEDULER_POLL_MS);
   if (globalThis._autoFarmTimer.unref) globalThis._autoFarmTimer.unref();
 
-  console.log("[AutoFarm] Scheduler started");
+  console.log("[AutoFarm] Background scheduler started");
 }
 
 /**

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-import { Card, Button, Toggle, Input, Badge, CardSkeleton } from "@/shared/components";
+import { Card, Button, Toggle, Badge, CardSkeleton } from "@/shared/components";
 
 const SEVERITY_BADGE = {
   critical: "error",
@@ -19,8 +19,7 @@ export default function AlertsPage() {
   const [alerts, setAlerts] = useState([]);
   const [cfg, setCfg] = useState({
     alertEnabled: false,
-    alertWebhookUrl: "",
-    fallbackWebhookConfigured: false,
+    webhookConfigured: false,
     alertOnBruteForce: true,
     alertOnSpam: true,
     alertOnLowProxy: true,
@@ -77,12 +76,12 @@ export default function AlertsPage() {
       const res = await fetch("/api/alerts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "test", webhookUrl: cfg.alertWebhookUrl }),
+        body: JSON.stringify({ action: "test" }),
       });
       const data = await res.json();
       if (res.ok && data.ok) {
         if (Array.isArray(data.alerts)) setAlerts(data.alerts);
-        setStatusMsg({ type: "success", text: "Test alert sent to Discord webhook!" });
+        setStatusMsg({ type: "success", text: "Test alert sent to the configured Discord webhook!" });
       } else {
         setStatusMsg({ type: "error", text: data.error || "Failed to send test alert" });
       }
@@ -149,26 +148,17 @@ export default function AlertsPage() {
             />
           </div>
 
-          <div className="flex flex-col gap-2 border-t border-black/5 pt-4 dark:border-white/10">
-            <label className="text-xs font-medium text-text-main">
-              Discord Webhook URL {cfg.fallbackWebhookConfigured ? "(kosongkan untuk otomatis pakai webhook dari Profile)" : ""}
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <Input
-                type="url"
-                placeholder="https://discord.com/api/webhooks/..."
-                value={cfg.alertWebhookUrl}
-                onChange={(e) => setCfg((prev) => ({ ...prev, alertWebhookUrl: e.target.value }))}
-                className="flex-1 min-w-[240px]"
-              />
-              <Button
-                size="sm"
-                variant="primary"
-                loading={saving}
-                onClick={() => saveSettings({ alertWebhookUrl: cfg.alertWebhookUrl })}
-              >
-                Save
-              </Button>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/5 pt-4 dark:border-white/10">
+            <div>
+              <p className="text-sm font-semibold">Discord Webhook</p>
+              <p className="text-xs text-text-muted">
+                Diatur sekali di menu Profile &gt; Security (bagian Security Code) dan dipakai bersama untuk alert.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Badge variant={cfg.webhookConfigured ? "success" : "warning"}>
+                {cfg.webhookConfigured ? "Configured" : "Not configured"}
+              </Badge>
               <Button
                 size="sm"
                 variant="secondary"
@@ -176,15 +166,15 @@ export default function AlertsPage() {
                 loading={testing}
                 onClick={handleTest}
               >
-                Test Alert
+                Test
               </Button>
             </div>
-            {statusMsg.text && (
-              <p className={`text-xs ${statusMsg.type === "error" ? "text-red-500" : "text-emerald-500"}`}>
-                {statusMsg.text}
-              </p>
-            )}
           </div>
+          {statusMsg.text && (
+            <p className={`text-xs ${statusMsg.type === "error" ? "text-red-500" : "text-emerald-500"}`}>
+              {statusMsg.text}
+            </p>
+          )}
 
           <div className="grid grid-cols-1 gap-3 border-t border-black/5 pt-4 sm:grid-cols-2 dark:border-white/10">
             <Toggle

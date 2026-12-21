@@ -22,11 +22,25 @@ const TYPE_SETTING_KEYS = {
   provider_down: "alertOnProviderDown",
 };
 
+// Single source of truth for the Discord webhook: the one configured in
+// Security settings (Profile page). The env var and the legacy
+// `alertWebhookUrl` are only fallbacks for older installs.
+export function getDiscordWebhookUrl(settings = {}) {
+  return String(
+    settings.securityCodeWebhookUrl ||
+      process.env.DISCORD_WEBHOOK_URL ||
+      settings.alertWebhookUrl ||
+      ""
+  ).trim();
+}
+
 export function normalizeAlertSettings(settings = {}) {
+  const webhookConfigured = isValidDiscordWebhookUrl(getDiscordWebhookUrl(settings));
   return {
     alertEnabled: settings.alertEnabled === true,
-    alertWebhookUrl: String(settings.alertWebhookUrl || "").trim(),
-    fallbackWebhookConfigured: isValidDiscordWebhookUrl(settings.securityCodeWebhookUrl || ""),
+    webhookConfigured,
+    // Kept as an alias for older clients that read this flag.
+    fallbackWebhookConfigured: webhookConfigured,
     alertOnBruteForce: settings.alertOnBruteForce !== false,
     alertOnSpam: settings.alertOnSpam !== false,
     alertOnLowProxy: settings.alertOnLowProxy !== false,
@@ -126,7 +140,7 @@ export async function recordAndDispatchAlert({
     const cfg = normalizeAlertSettings(settings);
     const settingKey = TYPE_SETTING_KEYS[type];
     const typeAllowed = !settingKey || cfg[settingKey] === true;
-    const webhookUrl = cfg.alertWebhookUrl || String(settings.securityCodeWebhookUrl || "").trim();
+    const webhookUrl = getDiscordWebhookUrl(settings);
 
     if (cfg.alertEnabled && typeAllowed && isValidDiscordWebhookUrl(webhookUrl)) {
       await postDiscordAlert(webhookUrl, alert).then((r) => {
@@ -141,13 +155,14 @@ export async function recordAndDispatchAlert({
   return { recorded: true, alert };
 }
 
-export async function sendTestAlert(webhookUrlOverride = "") {
+export async function sendTestAlert() {
   const settings = await getSettings().catch(() => ({}));
-  const webhookUrl = String(
-    webhookUrlOverride || settings.alertWebhookUrl || settings.securityCodeWebhookUrl || ""
-  ).trim();
+  // The webhook always comes from server-side settings/env, never from the client.
+  const webhookUrl = getDiscordWebhookUrl(settings);
   if (!isValidDiscordWebhookUrl(webhookUrl)) {
-    throw new Error("Discord Webhook URL belum valid (harus https://discord.com/api/webhooks/...)");
+    throw new Error(
+      "Discord Webhook belum dikonfigurasi. Simpan URL webhook di menu Profile > Security (atau set env DISCORD_WEBHOOK_URL)."
+    );
   }
   const testAlert = {
     id: `test-${Date.now()}`,

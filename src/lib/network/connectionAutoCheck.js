@@ -8,6 +8,7 @@ import { testSingleConnection } from "@/app/api/providers/[id]/test/testUtils.js
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { getKiroUsage } from "open-sse/services/usage/kiro.js";
+import { guardKiroZeroCredit } from "@/lib/network/kiroCreditGuard.js";
 
 const BOOT_CHECK_DELAY_MS = 90 * 1000; // 90s after server startup so boot stays fast & responsive
 const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
@@ -250,10 +251,17 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 1 
           }
 
           // Kiro's testSingleConnection only checks local expiresAt without hitting Kiro's API.
-          // Perform a live quota probe through the connection's own proxy so rejected tokens are caught.
-          if (res.valid && conn.provider === "kiro" && conn.accessToken) {
+          // Perform a live quota probe through the connection's own proxy so rejected tokens are caught
+          // and exhausted (0%) credit switches the connection OFF. API-key Kiro connections are
+          // probed too (bearer api key + tokentype header inside getKiroUsage).
+          const kiroTokenOf = (c) =>
+            c?.accessToken || (c?.providerSpecificData?.authMethod === "api_key" ? c?.apiKey : null);
+          let creditDisabled = false;
+          if (res.valid && conn.provider === "kiro" && kiroTokenOf(conn)) {
             try {
               const latestConn = (await getProviderConnectionById(conn.id).catch(() => null)) || conn;
+              const latestToken = kiroTokenOf(latestConn);
+              if (!latestToken) throw new Error("no kiro token");
               const proxyCfg = await resolveConnectionProxyConfig(latestConn.providerSpecificData || {});
               const proxyOpts =
                 proxyCfg.connectionProxyEnabled || proxyCfg.vercelRelayUrl
@@ -266,17 +274,33 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 1 
                     }
                   : null;
               const kiroUsage = await getKiroUsage(
-                latestConn.accessToken,
+                latestToken,
                 latestConn.providerSpecificData || {},
                 proxyOpts
               ).catch(() => null);
               if (kiroUsage?.message && isPermanentAccountFailure(kiroUsage.message)) {
                 res = { valid: false, error: kiroUsage.message };
+              } else if (kiroUsage?.quotas && Object.keys(kiroUsage.quotas).length > 0 && !kiroUsage.message) {
+                const creditGuard = await guardKiroZeroCredit(latestConn, kiroUsage.quotas).catch(() => null);
+                creditDisabled = Boolean(creditGuard?.disabled);
               }
             } catch {}
           }
 
           checked += 1;
+          if (creditDisabled) {
+            disabled += 1;
+            disabledConnections.push({
+              id: conn.id,
+              provider: conn.provider,
+              name: conn.name || conn.email || conn.id.slice(0, 8),
+              error: "Kiro credit exhausted (0%) — auto-disabled",
+              reason: "zero_credit",
+            });
+            // Do not count as healthy or clear dead-account strikes: the account
+            // was just switched OFF and must stay OFF until manually re-enabled.
+            continue;
+          }
           if (res.valid) {
             healthy += 1;
             await resetDeadAccountStrikes(conn).catch(() => {});

@@ -86,6 +86,7 @@ export default function ModelSelectModal({
   addedModelValues = [],
   closeOnSelect = true,
   allowProviderWildcard = false,
+  providerGroups = null,
 }) {
   // Live-fetched connections on modal open, fallback to activeProviders prop
   const [fetchedConnections, setFetchedConnections] = useState(null);
@@ -226,7 +227,7 @@ export default function ModelSelectModal({
   const allProviders = useMemo(() => ({ ...OAUTH_PROVIDERS, ...FREE_PROVIDERS, ...FREE_TIER_PROVIDERS, ...APIKEY_PROVIDERS }), []);
 
   // Group models by provider with priority order
-  const groupedModels = useMemo(() => {
+  const computedGroups = useMemo(() => {
     const groups = {};
     // Keyed by provider id so a provider added to LIVE_CATALOG_PROVIDERS only needs
     // its connection ids above, not another ternary.
@@ -470,6 +471,29 @@ export default function ModelSelectModal({
 
     return groups;
   }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels]);
+
+  // Callers that have a server-built catalog (the Combo page) can pass it in so
+  // every provider with an active API-key/OAuth connection is offered. Merge it
+  // with the locally computed groups instead of replacing them: live per-account
+  // catalogs, disabled models and per-connection enabledModels stay intact.
+  const groupedModels = useMemo(() => {
+    if (!providerGroups || typeof providerGroups !== "object" || kindFilter) return computedGroups;
+    const merged = { ...computedGroups };
+    for (const [providerId, group] of Object.entries(providerGroups)) {
+      if (!group?.models?.length) continue;
+      const local = merged[providerId];
+      if (!local || !local.models?.length) {
+        merged[providerId] = group;
+        continue;
+      }
+      // Live catalogs supersede the static list; don't resurrect stale entries.
+      if (LIVE_CATALOG_PROVIDERS.includes(providerId)) continue;
+      const seen = new Set(local.models.map((m) => m.value));
+      const extra = group.models.filter((m) => m.value && !m.isPlaceholder && !seen.has(m.value));
+      if (extra.length) merged[providerId] = { ...local, models: [...local.models, ...extra] };
+    }
+    return merged;
+  }, [computedGroups, providerGroups, kindFilter]);
 
   // Parse search query into structured query (regex, positive tokens, negative tokens)
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
@@ -848,4 +872,5 @@ ModelSelectModal.propTypes = {
   addedModelValues: PropTypes.arrayOf(PropTypes.string),
   closeOnSelect: PropTypes.bool,
   allowProviderWildcard: PropTypes.bool,
+  providerGroups: PropTypes.object,
 };

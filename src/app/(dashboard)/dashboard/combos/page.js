@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import Link from "next/link";
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -73,6 +74,10 @@ export default function CombosPage() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingCombo, setEditingCombo] = useState(null);
   const [activeProviders, setActiveProviders] = useState([]);
+  // Provider/model groups built server-side from active connections (API key +
+  // OAuth) + the shared catalog + custom models. Fed to every picker on this
+  // page so a connected provider is never missing from the dropdown.
+  const [connectedModelGroups, setConnectedModelGroups] = useState({});
   const [comboStrategies, setComboStrategies] = useState({});
   const [capacityAdapter, setCapacityAdapter] = useState(EMPTY_CAPACITY_ADAPTER);
   const { getCaps } = useModelCaps();
@@ -194,7 +199,12 @@ export default function CombosPage() {
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
 
       // Only LLM combos here - webSearch/webFetch combos belong to media-providers/web
-      if (combosRes.ok) setCombos((combosData.combos || []).filter(c => !c.kind || c.kind === "llm"));
+      if (combosRes.ok) {
+        setCombos((combosData.combos || []).filter(c => !c.kind || c.kind === "llm"));
+        setConnectedModelGroups(
+          Object.fromEntries((combosData.availableModels || []).map((g) => [g.id, g]))
+        );
+      }
       if (providersRes.ok) {
         setActiveProviders((providersData.connections || []).filter((c) => c.isActive !== false));
       }
@@ -575,6 +585,7 @@ export default function CombosPage() {
                   getCaps={getCaps}
                   comboByName={comboByName}
                   activeProviders={activeProviders}
+                  providerGroups={connectedModelGroups}
                   copied={copied}
                   onCopy={copy}
                   onEdit={() => setEditingCombo(combo)}
@@ -595,6 +606,7 @@ export default function CombosPage() {
         capacityAdapter={capacityAdapter}
         onChange={handleSetCapacityAdapter}
         activeProviders={activeProviders}
+        providerGroups={connectedModelGroups}
         getCaps={getCaps}
       />
 
@@ -606,6 +618,7 @@ export default function CombosPage() {
           onClose={() => setShowCreateModal(false)}
           onSave={handleCreate}
           activeProviders={activeProviders}
+          providerGroups={connectedModelGroups}
         />
       )}
 
@@ -617,6 +630,7 @@ export default function CombosPage() {
           onClose={() => setEditingCombo(null)}
           onSave={(data) => handleUpdate(editingCombo.id, data)}
           activeProviders={activeProviders}
+          providerGroups={connectedModelGroups}
         />
       )}
 
@@ -666,7 +680,7 @@ function getRouterModelStatus(routerModel, activeProviders) {
   return { ready: false, label: "Not configured", providerId };
 }
 
-function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], copied, onCopy, onEdit, onDelete, strategy = {}, onSetStrategy, selected = false, onToggleSelect }) {
+function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], providerGroups = null, copied, onCopy, onEdit, onDelete, strategy = {}, onSetStrategy, selected = false, onToggleSelect }) {
   const [showJudgeSelect, setShowJudgeSelect] = useState(false);
   const [showRouterSelect, setShowRouterSelect] = useState(false);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
@@ -850,6 +864,7 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
           onClose={() => setShowJudgeSelect(false)}
           onSelect={(m) => { onSetStrategy({ judgeModel: m?.value || "" }); setShowJudgeSelect(false); }}
           activeProviders={activeProviders}
+          providerGroups={providerGroups}
           title="Select Judge Model"
           addedModelValues={judge ? [judge] : []}
           closeOnSelect={true}
@@ -863,6 +878,7 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
           onClose={() => setShowRouterSelect(false)}
           onSelect={(m) => { onSetStrategy({ routerModel: m?.value || "" }); setShowRouterSelect(false); }}
           activeProviders={activeProviders}
+          providerGroups={providerGroups}
           title="Select System One Router Model"
           kindFilter="systemone"
           addedModelValues={routerModel ? [routerModel] : []}
@@ -885,7 +901,7 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
   );
 }
 
-function CapacityAdapterSection({ capacityAdapter, onChange, activeProviders, getCaps }) {
+function CapacityAdapterSection({ capacityAdapter, onChange, activeProviders, providerGroups = null, getCaps }) {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1080,6 +1096,7 @@ function CapacityAdapterCap({ cap, entry, onChange, activeProviders, getCaps }) 
           onSelect={handleAdd}
           onDeselect={handleDeselect}
           activeProviders={activeProviders}
+          providerGroups={providerGroups}
           title={`Add ${cap.label} Model`}
           addedModelValues={models}
           capFilter={cap.key}
@@ -1188,7 +1205,7 @@ function ModelItem({ id, index, model, isFirst, isLast, onEdit, onMoveUp, onMove
   );
 }
 
-function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindFilter = null }) {
+function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, providerGroups = null, kindFilter = null }) {
   // Initialize state with combo values - key prop on parent handles reset on remount
   const [name, setName] = useState(combo?.name || "");
   const [models, setModels] = useState(combo?.models || []);
@@ -1381,6 +1398,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
           onSelect={handleAddModel}
           onDeselect={handleDeselectModel}
           activeProviders={activeProviders}
+          providerGroups={providerGroups}
           modelAliases={modelAliases}
           title="Add Model to Combo"
           kindFilter={kindFilter}

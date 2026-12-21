@@ -214,6 +214,10 @@ export class DefaultExecutor extends BaseExecutor {
     if (rt?.baseUrl) {
       return rt.urlSuffix ? `${rt.baseUrl}${rt.urlSuffix}` : rt.baseUrl;
     }
+    // Per-connection full URL override (e.g. bridge servers registered as extra
+    // accounts of the same provider, so the client route stays <provider>/<model>).
+    const overrideUrl = credentials?.providerSpecificData?.baseUrlOverride;
+    if (overrideUrl) return overrideUrl;
     if (this.provider?.startsWith?.("openai-compatible-")) {
       const baseUrl = credentials?.providerSpecificData?.baseUrl || OPENAI_COMPAT_BASE;
       const normalized = baseUrl.replace(/\/$/, "");

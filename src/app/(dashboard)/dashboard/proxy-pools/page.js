@@ -1538,10 +1538,10 @@ export default function ProxyPoolsPage() {
               <input
                 type="number"
                 min={100}
-                max={2000}
+                max={10000}
                 step={50}
                 value={autoFarmMaxProxies}
-                onChange={(e) => setAutoFarmMaxProxies(Math.max(100, Math.min(2000, Number(e.target.value) || 500)))}
+                onChange={(e) => setAutoFarmMaxProxies(Math.max(100, Math.min(10000, Number(e.target.value) || 500)))}
                 className="w-16 rounded-md border border-border bg-bg px-2 py-1 text-xs text-text-main"
               />
             </label>

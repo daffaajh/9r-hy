@@ -1032,6 +1032,7 @@ export default function ProfilePage() {
                   <p className="font-medium text-sm sm:text-base">Security Code</p>
                   <p className="text-xs sm:text-sm text-text-muted">
                     When ON, signing in requires a 6-digit verification code sent to your Discord webhook along with IP &amp; device log.
+                    The same webhook is also used for Discord Alerts (single shared setting).
                   </p>
                 </div>
                 <Toggle
@@ -1043,7 +1044,7 @@ export default function ProfilePage() {
 
               <form onSubmit={handleSaveSecurityWebhook} className="flex flex-col gap-3">
                 <div className="flex flex-col gap-2">
-                  <label className="text-xs sm:text-sm font-medium">Discord Webhook URL</label>
+                  <label className="text-xs sm:text-sm font-medium">Discord Webhook URL (Security Code &amp; Alerts)</label>
                   <Input
                     type="url"
                     placeholder="https://discord.com/api/webhooks/..."

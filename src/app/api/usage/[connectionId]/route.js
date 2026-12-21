@@ -14,6 +14,7 @@ import {
   recordDeadAccountStrike,
   resetDeadAccountStrikes,
 } from "@/lib/network/connectionAutoCheck.js";
+import { guardKiroZeroCredit } from "@/lib/network/kiroCreditGuard.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
 const AUTH_EXPIRED_PATTERNS = ["expired", "authentication", "unauthorized", "401", "re-authorize"];
@@ -228,6 +229,18 @@ export async function GET(request, { params }) {
           lastError: null,
           lastErrorAt: null,
         }).catch(() => {});
+      }
+    }
+
+    // Kiro credit guard: switch the connection OFF when every quota bucket is
+    // exhausted (0%). Runs after the strike logic so this final write wins and
+    // the connection is not re-activated by a "healthy quotas" path.
+    if (connection.provider === "kiro" && !usage?.message) {
+      try {
+        const creditGuard = await guardKiroZeroCredit(connection, usage?.quotas);
+        if (creditGuard.disabled) usage = { ...usage, autoDisabledByCredit: true };
+      } catch (error) {
+        console.warn(`[Usage] ${connection.provider}: credit guard failed: ${error.message}`);
       }
     }
 

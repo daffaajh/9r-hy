@@ -29,7 +29,8 @@ export async function PATCH(request) {
     const body = await request.json().catch(() => ({}));
     const patch = {};
     if (body.alertEnabled !== undefined) patch.alertEnabled = Boolean(body.alertEnabled);
-    if (body.alertWebhookUrl !== undefined) patch.alertWebhookUrl = String(body.alertWebhookUrl || "").trim();
+    // Webhook URL is managed once in Security settings; it is intentionally
+    // not accepted from the Alerts page.
     if (body.alertOnBruteForce !== undefined) patch.alertOnBruteForce = Boolean(body.alertOnBruteForce);
     if (body.alertOnSpam !== undefined) patch.alertOnSpam = Boolean(body.alertOnSpam);
     if (body.alertOnLowProxy !== undefined) patch.alertOnLowProxy = Boolean(body.alertOnLowProxy);
@@ -50,7 +51,8 @@ export async function POST(request) {
       return NextResponse.json({ ok: true, alerts: [] });
     }
     if (body?.action === "test") {
-      const alert = await sendTestAlert(body?.webhookUrl || "");
+      // Uses the webhook stored in settings (or DISCORD_WEBHOOK_URL env).
+      const alert = await sendTestAlert();
       const alerts = await getAlertsHistory();
       return NextResponse.json({ ok: true, alert, alerts });
     }

@@ -180,7 +180,7 @@ export async function POST(request) {
     if (body?.action === "auto-farm-toggle") {
       const enabled = Boolean(body.enabled);
       const intervalHours = Math.max(1, Math.min(24, Number(body?.intervalHours) || 1));
-      const maxProxies = Math.max(100, Math.min(2000, Number(body?.maxProxies) || 500));
+      const maxProxies = Math.max(100, Math.min(10000, Number(body?.maxProxies) || 500));
 
       await updateSettings({
         autoFarmEnabled: enabled,

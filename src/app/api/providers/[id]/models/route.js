@@ -316,6 +316,12 @@ const PROVIDER_MODELS_CONFIG = {
   },
   openai: createOpenAIModelsConfig("https://api.openai.com/v1/models"),
   openrouter: createOpenAIModelsConfig("https://openrouter.ai/api/v1/models"),
+  // Kilo Code proxies the OpenRouter catalog via its gateway. The /models
+  // endpoint is public (no auth needed), so no token guard is required.
+  kilocode: {
+    ...createOpenAIModelsConfig("https://api.kilo.ai/api/gateway/models"),
+    // Gateway returns `data` already in OpenAI shape; parseResponse default handles it.
+  },
   nous: {
     ...createOpenAIModelsConfig(NOUS_MODELS_URL),
     parseResponse: normalizeRoutedNousModels,

@@ -24,6 +24,7 @@ import AddCustomModelModal from "./AddCustomModelModal";
 import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import CustomConfigCard from "./CustomConfigCard";
+import OpenCodeComboCard, { OPENCODE_PROVIDERS } from "./OpenCodeComboCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
@@ -48,6 +49,16 @@ function sleep(ms) {
 }
 
 const RECONNECT_UNSUPPORTED_PROVIDERS = new Set(["kiro", "cursor", "zed", "gitlab", "codex", "xai", "trae", "windsurf", "xiaomi-mimo"]);
+
+// Humanize a remaining duration: "45 mnt", "1 jam 2 mnt", "3 jam".
+function formatRemainingDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const totalMinutes = Math.ceil(ms / 60000);
+  if (totalMinutes < 60) return `${totalMinutes} mnt`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes ? `${hours} jam ${minutes} mnt` : `${hours} jam`;
+}
 
 export default function ProviderDetailPage() {
   const params = useParams();
@@ -121,6 +132,19 @@ export default function ProviderDetailPage() {
   const [runAllModelsProgress, setRunAllModelsProgress] = useState(null);
   const [runAllModelsSummary, setRunAllModelsSummary] = useState(null);
   const [runAllModelsResults, setRunAllModelsResults] = useState({});
+  const [runAllModelsNotice, setRunAllModelsNotice] = useState("");
+  const [showRunAllModelsConfirm, setShowRunAllModelsConfirm] = useState(false);
+  // Sync Models state (scan live catalog vs current list, then add/delete in a popup)
+  const [showSyncModels, setShowSyncModels] = useState(false);
+  const [syncModelsBusy, setSyncModelsBusy] = useState(false);
+  const [syncModelsApplying, setSyncModelsApplying] = useState(false);
+  const [syncModelsError, setSyncModelsError] = useState("");
+  const [syncModelsDiff, setSyncModelsDiff] = useState(null);
+  const [syncModelsSelection, setSyncModelsSelection] = useState({});
+  // Auto Anti-Limit state (per-provider, stored in providerStrategies[providerId].antiLimit)
+  const [antiLimitEnabled, setAntiLimitEnabled] = useState(false);
+  // Last recorded upstream 429 reset time for this provider (from Retry-After)
+  const [providerLimitState, setProviderLimitState] = useState(null);
 
   const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
 
@@ -340,6 +364,30 @@ export default function ProviderDetailPage() {
       .catch(() => {});
   }, [providerId]);
 
+  // Poll the last recorded upstream 429 reset time (OpenCode free has no usage API,
+  // only a Retry-After header). The label is formatted in the effect to avoid SSR mismatch.
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetch(`/api/providers/${providerId}/limit-status`, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const resetsAt = data?.resetsAt ? new Date(data.resetsAt) : null;
+        const resetLabel = resetsAt && !Number.isNaN(resetsAt.getTime())
+          ? resetsAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : null;
+        const remainingLabel = resetsAt ? formatRemainingDuration(resetsAt.getTime() - Date.now()) : null;
+        if (!cancelled) setProviderLimitState({ ...data, resetLabel, remainingLabel });
+      } catch {
+        // ignore
+      }
+    };
+    load();
+    const timer = setInterval(load, 60000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [providerId]);
+
   const fetchConnections = useCallback(async () => {
     try {
       const [connectionsRes, nodesRes, proxyPoolsRes, settingsRes] = await Promise.all([
@@ -363,6 +411,7 @@ export default function ProviderDetailPage() {
       const override = (settingsData.providerStrategies || {})[providerId] || {};
       setProviderStrategy(override.fallbackStrategy || null);
       setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
+      setAntiLimitEnabled(override.antiLimit === true);
       // Load per-provider thinking config
       const thinkingCfg = (settingsData.providerThinking || {})[providerId] || {};
       setThinkingMode(thinkingCfg.mode || "auto");
@@ -453,6 +502,30 @@ export default function ProviderDetailPage() {
   const handleStickyLimitChange = (value) => {
     setProviderStickyLimit(value);
     saveProviderStrategy("round-robin", value);
+  };
+
+  // Auto Anti-Limit: when a request is rate-limited (429/403/503), the router
+  // rotates to another proxy pool for the same provider and retries.
+  const handleAntiLimitToggle = async (enabled) => {
+    setAntiLimitEnabled(enabled);
+    try {
+      const settingsRes = await fetch("/api/settings", { cache: "no-store" });
+      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
+      const current = settingsData.providerStrategies || {};
+      const override = { ...(current[providerId] || {}) };
+      if (enabled) override.antiLimit = true;
+      else delete override.antiLimit;
+      const updated = { ...current };
+      if (Object.keys(override).length === 0) delete updated[providerId];
+      else updated[providerId] = override;
+      await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ providerStrategies: updated }),
+      });
+    } catch (error) {
+      console.log("Error saving anti-limit setting:", error);
+    }
   };
 
   const saveThinkingConfig = async (mode) => {
@@ -1411,45 +1484,34 @@ export default function ProviderDetailPage() {
     }
   };
 
-  // Run All Models: test all models using the first active connection
+  // Run All Models: the API first "mances" the provider /models endpoint,
+  // merges the fresh catalog with the static registry, then tests every model.
   const handleRunAllModels = async () => {
     if (runAllModelsRunning) return;
-    
+
     const activeConnection = connections.find((c) => c.isActive !== false);
     if (!activeConnection) {
       alert(translate("Please add an active connection first"));
       return;
     }
 
-    // Get all models to test
-    const allModels = [
-      ...models,
-      ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
-    ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; });
-    const disabledSet = new Set(disabledModelIds);
-    const displayModels = allModels.filter((m) => !disabledSet.has(m.id));
-    const customModelRows = getProviderCustomModelRows({
+    // Estimasi awal hanya untuk label progress; total final diambil dari API
+    // setelah katalog live /models digabungkan dengan model statis.
+    const estimatedIds = new Set();
+    for (const m of [...models, ...kiloFreeModels, ...liveModels]) estimatedIds.add(m.id);
+    for (const m of getProviderCustomModelRows({
       customModels,
       modelAliases,
       providerAlias: providerStorageAlias,
       builtInModels: models,
       type: "llm",
-    });
-
-    const allModelIds = [
-      ...customModelRows.map((m) => m.id),
-      ...displayModels.map((m) => m.id),
-    ];
-
-    if (allModelIds.length === 0) {
-      alert(translate("No models to test"));
-      return;
-    }
+    })) estimatedIds.add(m.id);
 
     setRunAllModelsRunning(true);
-    setRunAllModelsProgress({ current: 0, total: allModelIds.length });
+    setRunAllModelsProgress({ current: 0, total: estimatedIds.size });
     setRunAllModelsSummary(null);
     setRunAllModelsResults({});
+    setRunAllModelsNotice("");
     setModelTestResults({});
 
     try {
@@ -1464,43 +1526,150 @@ export default function ProviderDetailPage() {
         return;
       }
 
-      // Process results
+      // The server reports the exact catalog it tested (live + static).
       const results = data.results || [];
+      const total = data.models?.length || results.length;
+      setRunAllModelsProgress({ current: 0, total });
+
       const newResults = {};
+      const testStatusMap = {};
       let passed = 0;
       let failed = 0;
 
       results.forEach((result, index) => {
-        setRunAllModelsProgress({ current: index + 1, total: allModelIds.length });
+        setRunAllModelsProgress({ current: index + 1, total });
         newResults[result.modelId] = {
           ok: result.ok,
           latencyMs: result.latencyMs,
           error: result.error,
+          name: result.name,
+          source: result.source,
         };
+        // Hijau / merah per model (ModelRow membaca modelTestResults).
+        testStatusMap[result.modelId] = result.ok ? "ok" : "error";
         if (result.ok) passed += 1;
         else failed += 1;
       });
 
       setRunAllModelsResults(newResults);
-      
-      // Update modelTestResults for ModelRow display
-      const testStatusMap = {};
-      results.forEach((result) => {
-        testStatusMap[result.modelId] = result.ok ? "ok" : "error";
-      });
       setModelTestResults(testStatusMap);
+      setRunAllModelsSummary({ total: results.length, passed, failed });
 
-      setRunAllModelsSummary({
-        total: results.length,
-        passed,
-        failed,
-      });
+      if (data.liveError) {
+        setRunAllModelsNotice(`Live /models fetch warning: ${data.liveError}`);
+      }
     } catch (error) {
       console.log("Error running all models:", error);
       alert(translate("Failed to test models") + ": " + error.message);
     } finally {
       setRunAllModelsRunning(false);
       setRunAllModelsProgress(null);
+    }
+  };
+
+  // Normalize a model id by stripping provider prefixes so live and local ids compare equally.
+  const normalizeSyncModelId = (rawId) => {
+    let id = String(rawId || "").trim();
+    for (const prefix of [providerAlias, providerStorageAlias, providerId]) {
+      if (prefix && id.startsWith(`${prefix}/`)) {
+        id = id.slice(prefix.length + 1);
+        break;
+      }
+    }
+    return id;
+  };
+
+  // Sync Models: scan the provider's live catalog (account-scoped /models +
+  // public modelsFetcher), diff it with the current list, then show a popup
+  // where each add/delete can be ticked individually. Old models that no longer
+  // exist upstream are listed too so they can be cleaned up.
+  const handleOpenSyncModels = async () => {
+    if (syncModelsBusy) return;
+    setShowSyncModels(true);
+    setSyncModelsBusy(true);
+    setSyncModelsError("");
+    setSyncModelsDiff(null);
+
+    try {
+      const live = new Map();
+      const errors = [];
+
+      // 1) Account-scoped catalogs for every active connection.
+      for (const conn of connections.filter((c) => c.isActive !== false)) {
+        const res = await fetch(`/api/providers/${conn.id}/models`, { cache: "no-store" });
+        const data = await res.json().catch(() => null);
+        if (res.ok && Array.isArray(data?.models)) {
+          for (const m of data.models) {
+            const id = normalizeSyncModelId(m?.id);
+            if (id && !live.has(id)) live.set(id, { id, name: m?.name || id, source: "live" });
+          }
+        } else if (data?.error) {
+          errors.push(`${conn.name || conn.provider}: ${data.error}`);
+        }
+      }
+
+      // 2) Public catalog (modelsFetcher) already loaded for this provider.
+      for (const m of suggestedModels || []) {
+        const id = normalizeSyncModelId(m?.id);
+        if (id && !live.has(id)) live.set(id, { id, name: m?.name || id, source: "public" });
+      }
+
+      // Current list shown on this page (built-ins + custom models + aliases).
+      const current = new Map();
+      for (const m of [...models, ...kiloFreeModels]) {
+        const id = normalizeSyncModelId(m?.id);
+        if (id) current.set(id, { id, name: m?.name || id, origin: "builtin" });
+      }
+      for (const row of getProviderCustomModelRows({
+        customModels,
+        modelAliases,
+        providerAlias: providerStorageAlias,
+        builtInModels: models,
+        type: "llm",
+      })) {
+        const id = normalizeSyncModelId(row?.id);
+        if (id) current.set(id, { id, name: row?.name || id, origin: row?.source === "alias" ? "alias" : "custom", alias: row?.alias });
+      }
+
+      const add = [...live.values()].filter((m) => !current.has(m.id));
+      const remove = [...current.values()].filter((m) => !live.has(m.id));
+      const keep = [...current.values()].filter((m) => live.has(m.id));
+
+      setSyncModelsDiff({ add, remove, keep, errors, liveCount: live.size });
+      const selection = {};
+      for (const m of add) selection[`add:${m.id}`] = true;
+      // Old models default to unchecked: deleting is destructive, user opts in.
+      for (const m of remove) selection[`remove:${m.id}`] = false;
+      setSyncModelsSelection(selection);
+    } catch (error) {
+      setSyncModelsError(error?.message || "Failed to scan models");
+    } finally {
+      setSyncModelsBusy(false);
+    }
+  };
+
+  const handleApplySyncModels = async () => {
+    if (!syncModelsDiff || syncModelsApplying) return;
+    setSyncModelsApplying(true);
+    try {
+      for (const m of syncModelsDiff.add) {
+        if (!syncModelsSelection[`add:${m.id}`]) continue;
+        await handleAddCustomModel(m.id, "llm", providerStorageAlias);
+      }
+      for (const m of syncModelsDiff.remove) {
+        if (!syncModelsSelection[`remove:${m.id}`]) continue;
+        if (m.origin === "custom") {
+          await handleDeleteCustomModel(m.id, "llm", providerStorageAlias);
+        } else if (m.origin === "alias" && m.alias) {
+          await handleDeleteAlias(m.alias);
+        } else {
+          await handleDisableModel(m.id);
+        }
+      }
+      setShowSyncModels(false);
+      setSyncModelsDiff(null);
+    } finally {
+      setSyncModelsApplying(false);
     }
   };
 
@@ -2172,6 +2341,9 @@ export default function ProviderDetailPage() {
         </Card>
       )}
 
+      {/* OpenCode Combo: bridge servers + managed combo (only for OpenCode providers) */}
+      {OPENCODE_PROVIDERS.includes(providerId) && <OpenCodeComboCard providerId={providerId} />}
+
       {/* Per-provider user overrides (custom headers / connect timeout) */}
       <CustomConfigCard providerId={providerId} />
 
@@ -2215,13 +2387,37 @@ export default function ProviderDetailPage() {
                   size="sm"
                   variant="secondary"
                   icon="science"
-                  onClick={handleRunAllModels}
+                  onClick={() => setShowRunAllModelsConfirm(true)}
                   disabled={runAllModelsRunning || connections.filter((c) => c.isActive !== false).length === 0}
                 >
                   {runAllModelsRunning
                     ? `Testing... ${runAllModelsProgress ? `(${runAllModelsProgress.current}/${runAllModelsProgress.total})` : ""}`
                     : `Run All Models (${activeIds.length})`}
                 </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="sync"
+                  onClick={handleOpenSyncModels}
+                  disabled={syncModelsBusy}
+                >
+                  {syncModelsBusy ? "Scanning..." : "Sync Models"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={antiLimitEnabled ? "primary" : "secondary"}
+                  icon="shield"
+                  onClick={() => handleAntiLimitToggle(!antiLimitEnabled)}
+                  title="Rotate proxy pool automatically when the provider is rate-limited (only helps IP-based limits)"
+                >
+                  {antiLimitEnabled ? "Auto Anti-Limit: ON" : "Auto Anti-Limit: OFF"}
+                </Button>
+                {providerLimitState?.limited && providerLimitState?.resetLabel && (
+                  <Badge variant="error" icon="schedule" size="sm">
+                    Limit reset: {providerLimitState.resetLabel}
+                    {providerLimitState.remainingLabel ? ` · ${providerLimitState.remainingLabel}` : ""}
+                  </Badge>
+                )}
                 {disabledModelIds.length > 0 && (
                   <Button size="sm" variant="secondary" icon="restart_alt" onClick={handleEnableAll}>
                     Active All
@@ -2274,6 +2470,9 @@ export default function ProviderDetailPage() {
               <span className="text-red-600 dark:text-red-400">Failed: {runAllModelsSummary.failed}</span>
             </div>
           </div>
+        )}
+        {!!runAllModelsNotice && (
+          <p className="mb-3 break-words text-xs text-amber-600 dark:text-amber-400">{runAllModelsNotice}</p>
         )}
         {providerId === "zed" && !!liveModelsError && (
           <p className="text-xs text-red-500 mb-3 break-words">{liveModelsError}</p>
@@ -2410,6 +2609,98 @@ export default function ProviderDetailPage() {
           onSave={(result) => handleSaveAutoPing(scheduleConnection.id, result)}
         />
       )}
+
+      {/* Run All Models — kuota warning & konfirmasi */}
+      <ConfirmModal
+        isOpen={showRunAllModelsConfirm}
+        onClose={() => setShowRunAllModelsConfirm(false)}
+        onConfirm={async () => {
+          setShowRunAllModelsConfirm(false);
+          await handleRunAllModels();
+        }}
+        title="Run All Models"
+        message="Testing semua model akan memengaruhi kuota. Pastikan API key/OAuth memiliki credit cukup. Catatan: 1 API key / OAuth tidak bisa diganti dengan yang lain untuk provider yang sama saat test."
+        confirmText="Lanjutkan"
+        cancelText="Batal"
+        variant="danger"
+      />
+
+      {/* Sync Models popup: tick which live models to add and which old ones to delete */}
+      <Modal
+        isOpen={showSyncModels}
+        onClose={() => { if (!syncModelsApplying) setShowSyncModels(false); }}
+        title="Sync Models"
+      >
+        <div className="flex flex-col gap-3 text-sm">
+          {syncModelsBusy && <p className="text-xs text-text-muted">Scanning live catalog...</p>}
+          {!!syncModelsError && <p className="break-words text-xs text-red-500">{syncModelsError}</p>}
+          {syncModelsDiff && (
+            <>
+              {syncModelsDiff.errors?.length > 0 && (
+                <p className="break-words text-xs text-amber-600 dark:text-amber-400">{syncModelsDiff.errors.join(" · ")}</p>
+              )}
+              <p className="text-xs text-text-muted">
+                Live catalog: {syncModelsDiff.liveCount} · New: {syncModelsDiff.add.length} · Old: {syncModelsDiff.remove.length} · Match: {syncModelsDiff.keep.length}
+              </p>
+              {syncModelsDiff.add.length === 0 && syncModelsDiff.remove.length === 0 && (
+                <p className="text-xs text-text-muted">Everything is already in sync.</p>
+              )}
+
+              {syncModelsDiff.add.length > 0 && (
+                <div>
+                  <p className="mb-1 text-xs font-medium text-green-600 dark:text-green-400">New models (add)</p>
+                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                    {syncModelsDiff.add.map((m) => (
+                      <label key={`add-${m.id}`} className="flex items-center gap-2 rounded px-2 py-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.03]">
+                        <input
+                          type="checkbox"
+                          checked={!!syncModelsSelection[`add:${m.id}`]}
+                          onChange={(e) => setSyncModelsSelection((prev) => ({ ...prev, [`add:${m.id}`]: e.target.checked }))}
+                        />
+                        <span className="truncate text-xs">{m.name}</span>
+                        <span className="truncate text-[10px] text-text-muted">{m.id}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {syncModelsDiff.remove.length > 0 && (
+                <div>
+                  <p className="mb-1 text-xs font-medium text-red-600 dark:text-red-400">Old models (delete / disable)</p>
+                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                    {syncModelsDiff.remove.map((m) => (
+                      <label key={`remove-${m.id}`} className="flex items-center gap-2 rounded px-2 py-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.03]">
+                        <input
+                          type="checkbox"
+                          checked={!!syncModelsSelection[`remove:${m.id}`]}
+                          onChange={(e) => setSyncModelsSelection((prev) => ({ ...prev, [`remove:${m.id}`]: e.target.checked }))}
+                        />
+                        <span className="truncate text-xs">{m.name}</span>
+                        <span className="truncate text-[10px] text-text-muted">{m.id}</span>
+                        <span className="ml-auto shrink-0 text-[10px] text-text-muted">{m.origin}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button variant="ghost" size="sm" onClick={() => setShowSyncModels(false)} disabled={syncModelsApplying}>
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={handleApplySyncModels}
+                  disabled={syncModelsApplying || (syncModelsDiff.add.length === 0 && syncModelsDiff.remove.length === 0)}
+                >
+                  {syncModelsApplying ? "Applying..." : "Apply Selected"}
+                </Button>
+              </div>
+            </>
+          )}
+        </div>
+      </Modal>
 
       {/* AG Risk Confirmation Modal */}
       <ConfirmModal

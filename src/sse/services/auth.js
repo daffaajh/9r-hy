@@ -81,14 +81,23 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       const settings = await getSettings();
       const override = (settings.providerStrategies || {})[providerId] || {};
       const strategy = override.rotateStrategy || "none";
+      const antiLimit = override.antiLimit === true;
+      const excludeProxy = new Set(options?.excludeProxyPoolIds || []);
       let pickedId = override.proxyPoolId || null;
-      if (strategy !== "none") {
+      if (strategy !== "none" || antiLimit) {
         const allPools = await getProxyPools({ isActive: true });
-        const poolIds = allPools.filter(p => p.proxyUrl).map(p => p.id);
-        pickedId = pickProxyPoolId(poolIds, strategy, providerId);
+        let poolIds = allPools.filter(p => p.proxyUrl).map(p => p.id);
+        // Anti-limit: skip pools that already failed during this request.
+        if (antiLimit && excludeProxy.size > 0) {
+          const remaining = poolIds.filter((id) => !excludeProxy.has(id));
+          if (remaining.length > 0) poolIds = remaining;
+        }
+        if (poolIds.length > 0) {
+          pickedId = strategy !== "none" ? pickProxyPoolId(poolIds, strategy, providerId) : poolIds[0];
+        }
       }
       const resolvedProxy = await resolveConnectionProxyConfig({ proxyPoolId: pickedId || "" });
-      return {
+      const virtual = {
         id: "noauth",
         connectionName: "Public",
         isActive: true,
@@ -101,6 +110,40 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
           vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
           strictProxy: resolvedProxy.strictProxy === true,
         },
+      };
+
+      // Transparent bridge fallback: when 9r's own free lane already failed for
+      // this request, use bridge-backed connections of the SAME provider so the
+      // client keeps calling oc/<model> (no combo name change).
+      if (!excludeSet.has("noauth")) return virtual;
+
+      const bridges = (await getProviderConnections({ provider: providerId, isActive: true }))
+        .filter((c) => c?.providerSpecificData?.opencodeBridge === true && c?.providerSpecificData?.baseUrlOverride)
+        .filter((c) => !excludeSet.has(c.id));
+
+      const bridge = bridges[0];
+      if (!bridge) return virtual;
+
+      const bridgeProxy = await resolveConnectionProxyConfig(bridge.providerSpecificData || {});
+      return {
+        authType: bridge.authType,
+        apiKey: bridge.apiKey,
+        accessToken: bridge.accessToken,
+        connectionName: bridge.name || bridge.id,
+        connectionId: bridge.id,
+        providerSpecificData: {
+          ...(bridge.providerSpecificData || {}),
+          connectionProxyEnabled: bridgeProxy.connectionProxyEnabled,
+          connectionProxyUrl: bridgeProxy.connectionProxyUrl,
+          connectionNoProxy: bridgeProxy.connectionNoProxy,
+          connectionProxyPoolId: bridgeProxy.proxyPoolId || null,
+          vercelRelayUrl: bridgeProxy.vercelRelayUrl || "",
+          strictProxy: bridgeProxy.strictProxy === true,
+        },
+        availableAccountCount: bridges.length + 1,
+        testStatus: bridge.testStatus,
+        lastError: bridge.lastError,
+        _connection: bridge,
       };
     }
 
