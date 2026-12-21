@@ -55,3 +55,59 @@ export function clearProviderLimitState(provider) {
   if (!provider) return false;
   return store().delete(provider);
 }
+
+// Per-bridge-server rate-limit state for OpenCode Combo smart routing (auto-skip limited bridges).
+const BRIDGE_SCOPE = "__bridgeLimitState";
+
+function bridgeStore() {
+  if (!globalThis[BRIDGE_SCOPE]) globalThis[BRIDGE_SCOPE] = new Map();
+  return globalThis[BRIDGE_SCOPE];
+}
+
+export function recordBridgeLimit(serverId, retryAfter, { resetsAt = null } = {}) {
+  if (!serverId) return null;
+  const now = Date.now();
+  let resetMs = resetsAt ? Date.parse(resetsAt) : NaN;
+  if (!Number.isFinite(resetMs)) {
+    const secs = parseRetryAfterSeconds(retryAfter);
+    const effectiveSecs = secs !== null && secs > 0 ? secs : 60;
+    resetMs = now + effectiveSecs * 1000;
+  }
+  if (resetMs <= now) {
+    bridgeStore().delete(serverId);
+    return null;
+  }
+  const entry = {
+    serverId,
+    limited: true,
+    resetsAt: new Date(resetMs).toISOString(),
+    remainingSeconds: Math.max(1, Math.ceil((resetMs - now) / 1000)),
+    recordedAt: new Date(now).toISOString(),
+  };
+  bridgeStore().set(serverId, entry);
+  return entry;
+}
+
+export function getBridgeLimitState(serverId) {
+  if (!serverId) return null;
+  const entry = bridgeStore().get(serverId) || null;
+  if (!entry) return null;
+  const resetMs = Date.parse(entry.resetsAt);
+  if (!Number.isFinite(resetMs) || resetMs <= Date.now()) {
+    bridgeStore().delete(serverId);
+    return null;
+  }
+  return {
+    ...entry,
+    remainingSeconds: Math.max(1, Math.ceil((resetMs - Date.now()) / 1000)),
+  };
+}
+
+export function isBridgeLimited(serverId) {
+  return Boolean(getBridgeLimitState(serverId)?.limited);
+}
+
+export function clearBridgeLimit(serverId) {
+  if (!serverId) return false;
+  return bridgeStore().delete(serverId);
+}

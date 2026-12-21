@@ -6,6 +6,8 @@ import {
   Button,
   Modal,
   CardSkeleton,
+  Toggle,
+  Badge,
 } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
 
@@ -24,6 +26,16 @@ export default function SettingsPage() {
   const [showRestoreModal, setShowRestoreModal] = useState(false);
   const [restoreFile, setRestoreFile] = useState(null);
   const [restoring, setRestoring] = useState(false);
+  const [autoBackup, setAutoBackup] = useState({
+    autoBackupEnabled: false,
+    autoBackupDiscord: true,
+    autoBackupIntervalHours: 24,
+    autoBackupLastRunAt: null,
+    autoBackupLastStatus: null,
+    webhookConfigured: false,
+  });
+  const [localBackups, setLocalBackups] = useState([]);
+  const [autoBackupBusy, setAutoBackupBusy] = useState(false);
   const fileInputRef = useRef(null);
   const notify = useNotificationStore();
 
@@ -32,9 +44,10 @@ export default function SettingsPage() {
     const load = async () => {
       setLoading(true);
       try {
-        const [statsRes, infoRes] = await Promise.all([
+        const [statsRes, infoRes, autoRes] = await Promise.all([
           fetch(`/api/usage/stats?period=${period}`),
           fetch("/api/system/info"),
+          fetch("/api/backup/auto", { cache: "no-store" }),
         ]);
         if (!ignore) {
           if (statsRes.ok) {
@@ -44,6 +57,11 @@ export default function SettingsPage() {
           if (infoRes.ok) {
             const infoData = await infoRes.json();
             setSystemInfo(infoData);
+          }
+          if (autoRes.ok) {
+            const autoData = await autoRes.json();
+            if (autoData.settings) setAutoBackup(autoData.settings);
+            if (Array.isArray(autoData.localBackups)) setLocalBackups(autoData.localBackups);
           }
         }
       } catch (error) {
@@ -79,6 +97,60 @@ export default function SettingsPage() {
       notify.error("Failed to create backup");
     } finally {
       setDownloading(false);
+    }
+  };
+
+  const handleSaveAutoBackup = async (patch) => {
+    setAutoBackupBusy(true);
+    try {
+      const next = { ...autoBackup, ...patch };
+      setAutoBackup(next);
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "settings", ...patch }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.settings) {
+        setAutoBackup(data.settings);
+        if (Array.isArray(data.localBackups)) setLocalBackups(data.localBackups);
+        notify.success("Auto-backup settings saved");
+      } else {
+        notify.error(data.error || "Failed to save auto-backup settings");
+      }
+    } catch {
+      notify.error("Failed to save auto-backup settings");
+    } finally {
+      setAutoBackupBusy(false);
+    }
+  };
+
+  const handleRunAutoBackupNow = async (sendToDiscord = true) => {
+    setAutoBackupBusy(true);
+    try {
+      const res = await fetch("/api/backup/auto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "run-now", sendToDiscord }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        if (data.settings) setAutoBackup(data.settings);
+        if (Array.isArray(data.localBackups)) setLocalBackups(data.localBackups);
+        if (sendToDiscord && data.discord?.sent) {
+          notify.success(`Backup saved & sent to Discord (${data.discord.filename})`);
+        } else if (sendToDiscord && data.discord?.error) {
+          notify.warning(`Saved locally, Discord failed: ${data.discord.error}`);
+        } else {
+          notify.success(`Backup saved locally (${data.filename})`);
+        }
+      } else {
+        notify.error(data.error || "Auto-backup failed");
+      }
+    } catch {
+      notify.error("Auto-backup failed");
+    } finally {
+      setAutoBackupBusy(false);
     }
   };
 
@@ -181,8 +253,82 @@ export default function SettingsPage() {
               >
                 Restore from Backup
               </Button>
+              <Button
+                variant="secondary"
+                icon="send"
+                onClick={() => handleRunAutoBackupNow(true)}
+                loading={autoBackupBusy}
+                className="w-full sm:w-auto"
+              >
+                Send Backup to Discord Now
+              </Button>
             </div>
           </div>
+        </div>
+
+        {/* Scheduled Auto-Backup (7-day local rotation + Discord attachment) */}
+        <div className="mt-5 border-t border-black/5 pt-5 dark:border-white/10">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-sm font-semibold">Scheduled Auto-Backup (Local 7-File Rotation + Discord)</p>
+                <Badge variant={autoBackup.webhookConfigured ? "success" : "warning"} size="sm">
+                  {autoBackup.webhookConfigured ? "Discord Ready" : "No Discord Webhook"}
+                </Badge>
+              </div>
+              <p className="text-xs text-text-muted mt-1">
+                Saves backup to <code className="font-mono">./data/backups/</code> (keeps latest 7) and optionally sends the backup file to your Security Discord webhook.
+              </p>
+              {autoBackup.autoBackupLastStatus && (
+                <p className="text-xs text-text-muted mt-1">
+                  Last run: {autoBackup.autoBackupLastRunAt ? new Date(autoBackup.autoBackupLastRunAt).toLocaleString() : "Never"} — {autoBackup.autoBackupLastStatus}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 text-xs text-text-muted">
+                <span>Every(h):</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={autoBackup.autoBackupIntervalHours}
+                  onChange={(e) => {
+                    const val = Math.max(1, Math.min(168, Number(e.target.value) || 24));
+                    setAutoBackup((prev) => ({ ...prev, autoBackupIntervalHours: val }));
+                  }}
+                  onBlur={() => handleSaveAutoBackup({ autoBackupIntervalHours: autoBackup.autoBackupIntervalHours })}
+                  className="w-16 rounded-md border border-border bg-bg px-2 py-1 text-xs text-text-main"
+                />
+              </label>
+              <Toggle
+                checked={autoBackup.autoBackupDiscord}
+                disabled={autoBackupBusy}
+                onChange={(checked) => handleSaveAutoBackup({ autoBackupDiscord: checked })}
+                label="Discord"
+              />
+              <Toggle
+                checked={autoBackup.autoBackupEnabled}
+                disabled={autoBackupBusy}
+                onChange={(checked) => handleSaveAutoBackup({ autoBackupEnabled: checked })}
+                label="Auto-Backup"
+              />
+            </div>
+          </div>
+
+          {localBackups.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {localBackups.map((b) => (
+                <span
+                  key={b.name}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-0.5 text-[11px] font-mono text-text-muted"
+                >
+                  <span>{b.name}</span>
+                  <span>({formatBytes(b.size)})</span>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </Card>
 

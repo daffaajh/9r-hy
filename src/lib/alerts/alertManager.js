@@ -20,6 +20,7 @@ const TYPE_SETTING_KEYS = {
   spam: "alertOnSpam",
   low_proxy: "alertOnLowProxy",
   provider_down: "alertOnProviderDown",
+  key_quota: "alertOnKeyQuota",
 };
 
 // Single source of truth for the Discord webhook: the one configured in
@@ -45,6 +46,9 @@ export function normalizeAlertSettings(settings = {}) {
     alertOnSpam: settings.alertOnSpam !== false,
     alertOnLowProxy: settings.alertOnLowProxy !== false,
     alertOnProviderDown: settings.alertOnProviderDown !== false,
+    alertOnKeyQuota: settings.alertOnKeyQuota !== false,
+    autoBlockSpamIp: settings.autoBlockSpamIp === true,
+    spamRpmThreshold: Math.max(5, Math.min(500, Number(settings.spamRpmThreshold) || 25)),
   };
 }
 

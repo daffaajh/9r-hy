@@ -24,6 +24,9 @@ export default function AlertsPage() {
     alertOnSpam: true,
     alertOnLowProxy: true,
     alertOnProviderDown: true,
+    alertOnKeyQuota: true,
+    autoBlockSpamIp: false,
+    spamRpmThreshold: 25,
   });
 
   const fetchAlerts = useCallback(async () => {
@@ -204,6 +207,20 @@ export default function AlertsPage() {
               disabled={saving}
               label="Provider active accounts exhausted"
               onChange={(checked) => saveSettings({ alertOnProviderDown: checked })}
+            />
+            <Toggle
+              size="sm"
+              checked={cfg.alertOnKeyQuota !== false}
+              disabled={saving}
+              label="API Key quota warning (80% / 100%)"
+              onChange={(checked) => saveSettings({ alertOnKeyQuota: checked })}
+            />
+            <Toggle
+              size="sm"
+              checked={cfg.autoBlockSpamIp === true}
+              disabled={saving}
+              label={`Auto-Block SPAM IP (>= ${cfg.spamRpmThreshold || 25} req/m)`}
+              onChange={(checked) => saveSettings({ autoBlockSpamIp: checked })}
             />
           </div>
         </div>

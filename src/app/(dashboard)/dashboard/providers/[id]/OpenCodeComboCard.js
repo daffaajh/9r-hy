@@ -53,6 +53,7 @@ export default function OpenCodeComboCard({ providerId }) {
   const [excludedModels, setExcludedModels] = useState([]);
   const [modelTest, setModelTest] = useState({});
   const [serverTest, setServerTest] = useState({});
+  const [testingAllServers, setTestingAllServers] = useState(false);
   const [serverLimit, setServerLimit] = useState({});
   const [combo, setCombo] = useState(null);
   const [error, setError] = useState("");
@@ -203,6 +204,20 @@ export default function OpenCodeComboCard({ providerId }) {
     }
   };
 
+  const testAllServers = async () => {
+    const targets = servers.filter((s) => s.baseUrl);
+    if (targets.length === 0) return;
+    setTestingAllServers(true);
+    try {
+      await Promise.all([
+        ...targets.map((s) => testServer(s)),
+        checkLimits(targets),
+      ]);
+    } finally {
+      setTestingAllServers(false);
+    }
+  };
+
   // Test one combo member (e.g. "oc/big-pickle" or "ocb-jkt/big-pickle").
   const testMember = async (modelStr) => {
     setModelTest((prev) => ({ ...prev, [modelStr]: { state: "testing" } }));
@@ -318,13 +333,20 @@ export default function OpenCodeComboCard({ providerId }) {
                     {(() => {
                       const lim = serverLimit[server.id];
                       if (!lim) return null;
-                      if (!lim.ok) return <Badge variant="warning" size="sm">{lim.error || "unreachable"}</Badge>;
+                      if (!lim.ok) {
+                        return (
+                          <Badge variant="error" size="sm">
+                            <span className="mr-1 inline-block size-1.5 rounded-full bg-red-500" />
+                            Offline: {lim.error || "unreachable"}
+                          </Badge>
+                        );
+                      }
                       if (lim.limit?.limited) {
                         return (
                           <div className="flex items-center gap-1.5">
                             <Badge variant="error" size="sm" icon="schedule">
                               Limit reset: {formatResetLabel(lim.limit.resetsAt)}
-                              {lim.limit.remainingSeconds ? ` · ${formatRemaining(lim.limit.remainingSeconds)}` : ""}
+                              {lim.limit.remainingSeconds ? ` · ${formatRemaining(lim.limit.remainingSeconds)}` : ""} (auto-skip)
                             </Badge>
                             <button
                               type="button"
@@ -337,7 +359,12 @@ export default function OpenCodeComboCard({ providerId }) {
                           </div>
                         );
                       }
-                      return <Badge variant="success" size="sm">No limit</Badge>;
+                      return (
+                        <Badge variant="success" size="sm">
+                          <span className="mr-1 inline-block size-1.5 rounded-full bg-green-500" />
+                          Online · No limit
+                        </Badge>
+                      );
                     })()}
                   </div>
                 )}
@@ -353,6 +380,16 @@ export default function OpenCodeComboCard({ providerId }) {
             </Button>
             <Button size="sm" variant="secondary" icon="monitor_heart" onClick={() => checkLimits(servers)}>
               Check limits
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="science"
+              loading={testingAllServers}
+              disabled={testingAllServers || servers.length === 0}
+              onClick={testAllServers}
+            >
+              Test All Servers
             </Button>
             {combo && (
               <Badge variant="success" size="sm">

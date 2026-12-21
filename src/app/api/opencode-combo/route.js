@@ -17,6 +17,7 @@ import { getDisabledByProvider, getSettings, updateSettings } from "@/lib/db";
 import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { OPENAI_COMPATIBLE_PREFIX, getProviderAlias } from "@/shared/constants/providers";
 import { generateId } from "@/shared/utils";
+import { recordBridgeLimit, clearBridgeLimit } from "@/lib/network/providerLimitState.js";
 
 export const dynamic = "force-dynamic";
 
@@ -333,10 +334,18 @@ export async function POST(request) {
             return;
           }
           const data = await res.json();
+          const lim = data.limit || { limited: false };
+          if (lim.limited) {
+            recordBridgeLimit(server.id, lim.remainingSeconds || lim.retryAfterSeconds || 60, {
+              resetsAt: lim.resetsAt || null,
+            });
+          } else {
+            clearBridgeLimit(server.id);
+          }
           results[server.id] = {
             ok: true,
             name: data.name || server.name,
-            limit: data.limit || { limited: false },
+            limit: lim,
             ipv4: data.ipv4 || [],
           };
         } catch (error) {
@@ -360,6 +369,7 @@ export async function POST(request) {
         signal: AbortSignal.timeout(6000),
       });
       const data = await res.json().catch(() => ({}));
+      clearBridgeLimit(body.serverId);
       return NextResponse.json({ ok: res.ok, ...data });
     }
 

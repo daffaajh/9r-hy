@@ -35,6 +35,11 @@ export async function PATCH(request) {
     if (body.alertOnSpam !== undefined) patch.alertOnSpam = Boolean(body.alertOnSpam);
     if (body.alertOnLowProxy !== undefined) patch.alertOnLowProxy = Boolean(body.alertOnLowProxy);
     if (body.alertOnProviderDown !== undefined) patch.alertOnProviderDown = Boolean(body.alertOnProviderDown);
+    if (body.alertOnKeyQuota !== undefined) patch.alertOnKeyQuota = Boolean(body.alertOnKeyQuota);
+    if (body.autoBlockSpamIp !== undefined) patch.autoBlockSpamIp = Boolean(body.autoBlockSpamIp);
+    if (body.spamRpmThreshold !== undefined) {
+      patch.spamRpmThreshold = Math.max(5, Math.min(500, Number(body.spamRpmThreshold) || 25));
+    }
 
     const updated = await updateSettings(patch);
     return NextResponse.json({ ok: true, settings: normalizeAlertSettings(updated) });

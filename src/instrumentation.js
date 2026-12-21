@@ -22,5 +22,8 @@ export async function register() {
 
     const { startConnectionAutoCheckScheduler } = await import("@/lib/network/connectionAutoCheck.js");
     startConnectionAutoCheckScheduler();
+
+    const { startAutoBackupScheduler } = await import("@/lib/backup/autoBackup.js");
+    startAutoBackupScheduler();
   }
 }

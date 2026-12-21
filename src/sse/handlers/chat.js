@@ -31,7 +31,7 @@ import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../s
 import { recordApiKeyIpActivity } from "@/lib/db/repos/apiKeysRepo.js";
 import { extractRequestIp } from "@/lib/auth/securityCode.js";
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
-import { recordProviderLimitReset } from "@/lib/network/providerLimitState.js";
+import { recordProviderLimitReset, recordBridgeLimit } from "@/lib/network/providerLimitState.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -514,7 +514,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     } else if (credentials.providerSpecificData?.opencodeBridge === true) {
       // Bridge accounts are per-request fallbacks: never persist a model lock,
-      // so the next request can use them again immediately.
+      // but record an in-memory bridge limit on 429 so subsequent requests skip
+      // this limited bridge immediately without wasting latency.
+      if (Number(result.status) === 429 && credentials.providerSpecificData?.bridgeServerId) {
+        const ra = result.response?.headers?.get?.("retry-after") || null;
+        recordBridgeLimit(credentials.providerSpecificData.bridgeServerId, ra || 60);
+      }
     } else {
       await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs).catch(() => {});
     }

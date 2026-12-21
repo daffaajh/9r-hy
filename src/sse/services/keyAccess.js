@@ -26,7 +26,14 @@
 // The same context enforces per-key limits on ANY key (restricted or not): an
 // expired key gets 401, a key over its USD/token limit gets 429. Both carry
 // x-should-retry:false so SDK clients do not hammer a hard limit.
-import { getApiKeyByKey, getApiKeyPeriodUsage, isIpBlockedForKey } from "@/lib/db/repos/apiKeysRepo.js";
+import {
+  getApiKeyByKey,
+  getApiKeyPeriodUsage,
+  isIpBlockedForKey,
+  setApiKeyIpBlocked,
+} from "@/lib/db/repos/apiKeysRepo.js";
+import { getSettings } from "@/lib/localDb";
+import { recordAndDispatchAlert } from "@/lib/alerts/alertManager.js";
 import { extractRequestIp } from "@/lib/auth/securityCode.js";
 import { isKeyExpired, keyLimitStatus, formatLimitAmount } from "@/shared/utils/keyLimits.js";
 import { getCombos } from "@/lib/db/repos/combosRepo.js";
@@ -43,6 +50,29 @@ import * as log from "../utils/logger.js";
 
 const lower = (s) => String(s).toLowerCase();
 const canonicalModel = (provider, model) => lower(`${provider}/${model}`);
+
+// Rolling 60-second RPM tracker per (apiKeyId|ip) for SPAM detection & optional auto-block
+function trackKeyIpRpm(keyId, ip) {
+  if (!keyId || !ip || ip === "unknown") return 0;
+  if (!globalThis._apiKeyRpmTracker) {
+    globalThis._apiKeyRpmTracker = new Map();
+  }
+  const map = globalThis._apiKeyRpmTracker;
+  const now = Date.now();
+  const cutoff = now - 60_000;
+  const composite = `${keyId}|${ip}`;
+  const prev = map.get(composite) || [];
+  const next = prev.filter((ts) => ts > cutoff);
+  next.push(now);
+  map.set(composite, next);
+  // Evict stale entries periodically to keep memory bounded
+  if (map.size > 2000) {
+    for (const [k, arr] of map.entries()) {
+      if (!arr.length || arr[arr.length - 1] <= cutoff) map.delete(k);
+    }
+  }
+  return next.length;
+}
 
 /**
  * The client key, read from the same places and in the same order as the
@@ -84,15 +114,39 @@ export async function checkKeyLimits(record, now = new Date()) {
   }
   if (!record.limit) return null;
   const status = keyLimitStatus(record, await getApiKeyPeriodUsage(record.key, record.limit.reset, now), now);
-  if (!status.blocked) return null;
   const { type, value, reset } = record.limit;
   const period = reset === "never" ? "total" : reset;
   const used = formatLimitAmount(type, status.used);
-  log.warn("AUTH", `key-limits: key "${name}" used ${used} of its ${period} limit ${formatLimitAmount(type, value)}`);
-  const tail = status.resetsAt ? ` Resets at ${status.resetsAt}.` : " Raise the limit in the dashboard to continue.";
-  const retryAfterSec = status.resetsAt ? Math.max(1, Math.ceil((new Date(status.resetsAt) - now) / 1000)) : null;
-  return keyLimitResponse(HTTP_STATUS.RATE_LIMITED, "rate_limit_error", "quota_exceeded",
-    `API key "${name}" reached its ${period} limit of ${formatLimitAmount(type, value)} (${used} used).${tail}`, retryAfterSec);
+  const limitFmt = formatLimitAmount(type, value);
+  const pct = value > 0 ? Math.round((status.used / value) * 100) : 0;
+
+  if (status.blocked) {
+    void recordAndDispatchAlert({
+      type: "key_quota",
+      severity: "critical",
+      title: `API Key Quota Reached (100%)`,
+      message: `API key "${name}" reached its ${period} limit (${used} / ${limitFmt}).`,
+      dedupeKey: `key_quota_100_${record.id}_${period}`,
+      meta: { Key: name, Used: used, Limit: limitFmt, Period: period },
+    }).catch(() => {});
+    log.warn("AUTH", `key-limits: key "${name}" used ${used} of its ${period} limit ${limitFmt}`);
+    const tail = status.resetsAt ? ` Resets at ${status.resetsAt}.` : " Raise the limit in the dashboard to continue.";
+    const retryAfterSec = status.resetsAt ? Math.max(1, Math.ceil((new Date(status.resetsAt) - now) / 1000)) : null;
+    return keyLimitResponse(HTTP_STATUS.RATE_LIMITED, "rate_limit_error", "quota_exceeded",
+      `API key "${name}" reached its ${period} limit of ${limitFmt} (${used} used).${tail}`, retryAfterSec);
+  }
+
+  if (pct >= 80) {
+    void recordAndDispatchAlert({
+      type: "key_quota",
+      severity: "warning",
+      title: `API Key Quota Warning (${pct}%)`,
+      message: `API key "${name}" has used ${pct}% of its ${period} limit (${used} / ${limitFmt}).`,
+      dedupeKey: `key_quota_80_${record.id}_${period}`,
+      meta: { Key: name, Usage: `${pct}%`, Used: used, Limit: limitFmt, Period: period },
+    }).catch(() => {});
+  }
+  return null;
 }
 
 /**
@@ -108,8 +162,33 @@ export async function getKeyAccessContext(request) {
   const record = await getApiKeyByKey(apiKey);
   if (!record) return null;
   const clientIp = extractRequestIp(request);
-  const ipBlocked = await isIpBlockedForKey(record.id, clientIp).catch(() => false);
+  let ipBlocked = await isIpBlockedForKey(record.id, clientIp).catch(() => false);
   const name = record.name || record.id;
+
+  // SPAM RPM detection + optional Auto-Block IP
+  if (!ipBlocked) {
+    const rpm = trackKeyIpRpm(record.id, clientIp);
+    if (rpm >= 5) {
+      const settings = await getSettings().catch(() => ({}));
+      const threshold = Math.max(5, Math.min(500, Number(settings?.spamRpmThreshold) || 25));
+      if (rpm >= threshold) {
+        const autoBlock = settings?.autoBlockSpamIp === true;
+        if (autoBlock) {
+          await setApiKeyIpBlocked(record.id, clientIp, true).catch(() => {});
+          ipBlocked = true;
+        }
+        void recordAndDispatchAlert({
+          type: "spam",
+          severity: autoBlock ? "critical" : "warning",
+          title: autoBlock ? "SPAM IP Auto-Blocked" : "API Key SPAM Detected",
+          message: `IP ${clientIp} sent ${rpm} req/min on API key "${name}" (threshold: ${threshold} req/m)${autoBlock ? " — IP was automatically blocked." : "."}`,
+          dedupeKey: `spam_${record.id}_${clientIp}`,
+          meta: { Key: name, IP: clientIp, RPM: `${rpm}/m`, AutoBlocked: autoBlock ? "Yes" : "No" },
+        }).catch(() => {});
+      }
+    }
+  }
+
   const denied = ipBlocked
     ? keyLimitResponse(
         HTTP_STATUS.FORBIDDEN,

@@ -4,6 +4,7 @@ import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLock
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
+import { isBridgeLimited } from "@/lib/network/providerLimitState.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
@@ -110,9 +111,14 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       // client keeps calling oc/<model> (no combo name change).
       if (!excludeSet.has("noauth")) return virtual;
 
-      const bridges = (await getProviderConnections({ provider: providerId, isActive: true }))
+      const allBridges = (await getProviderConnections({ provider: providerId, isActive: true }))
         .filter((c) => c?.providerSpecificData?.opencodeBridge === true && c?.providerSpecificData?.baseUrlOverride)
         .filter((c) => !excludeSet.has(c.id));
+
+      // Smart routing: auto-skip bridge servers currently known to be rate-limited
+      // (avoid wasting 1-2s waiting for a 429 before moving to the next healthy bridge).
+      const healthyBridges = allBridges.filter((c) => !isBridgeLimited(c?.providerSpecificData?.bridgeServerId));
+      const bridges = healthyBridges.length > 0 ? healthyBridges : allBridges;
 
       const bridge = bridges[0];
       if (!bridge) return virtual;
