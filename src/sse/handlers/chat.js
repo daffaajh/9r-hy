@@ -32,6 +32,7 @@ import { recordApiKeyIpActivity } from "@/lib/db/repos/apiKeysRepo.js";
 import { extractRequestIp } from "@/lib/auth/securityCode.js";
 import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/autoHttpProxy.js";
 import { recordProviderLimitReset, recordBridgeLimit } from "@/lib/network/providerLimitState.js";
+import { withRequestSlot } from "@/lib/network/requestQueue.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 
 /**
@@ -40,6 +41,12 @@ import { resolveSmartChoice } from "../services/systemoneRouter.js";
  * Format detection and translation handled by translator
  */
 export async function handleChat(request, clientRawRequest = null) {
+  // Admission queue: bounded requests per minute and in flight; extra requests
+  // wait, and only a full/long queue returns "System sedang mengantri".
+  return withRequestSlot({ signal: request.signal }, () => handleChatInner(request, clientRawRequest));
+}
+
+async function handleChatInner(request, clientRawRequest = null) {
   let body;
   try {
     body = await request.json();

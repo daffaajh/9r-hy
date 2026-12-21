@@ -224,6 +224,24 @@ New landing page with:
 
 **Backup coverage:** `/api/backup` uses `exportDb()`, which already includes the combo (`combos` table), bridge nodes (`providerNodes`), bridge API keys (`providerConnections`) and the card config (`settings.opencodeCombo`). Restore (`/api/backup/restore` → `importDb`) restores all of them, so the OpenCode Combo survives backup/restore.
 
+### 16. Request Admission Queue
+**Location:** `src/lib/network/requestQueue.js`, hooked in `handleChat` (`src/sse/handlers/chat.js`)
+
+- Every API chat request goes through one shared queue, so the server accepts many requests whether they target the same or different providers
+- Defaults (all configurable):
+  - `REQUEST_LIMIT_PER_MINUTE` = `60` (rolling 1-minute window)
+  - `REQUEST_MAX_CONCURRENCY` = `32` in flight
+  - `REQUEST_QUEUE_MAX` = `200` waiting
+  - `REQUEST_QUEUE_MAX_WAIT_MS` = `60000`
+- Requests over the limits **wait in the queue** instead of failing immediately
+- Only when the queue is full or the wait is too long, the client gets:
+  ```json
+  { "error": { "message": "System sedang mengantri penuh, coba lagi sebentar.", "type": "queue_full", "queue": { "...": "..." } } }
+  ```
+  with HTTP `503` and `Retry-After: 5`
+- A streaming response keeps its slot until the stream finishes (released on close/cancel)
+- An aborted client request releases its queue position
+
   > **Tested 2026-12-21:** OpenCode Free returned `429 FreeUsageLimitError` even through 6+ different public proxy IPs (direct request also 429; `/zen/v1/models` stays 200). Also tested with 9r's own `wreq-js` TLS client (BoringSSL cipher list, `opencodeTlsClient.js`) → still `429`, `Retry-After` ≈ 1 hour. So the limit is upstream quota/account-based, not IP- or TLS-fingerprint-only. Proxy rotation cannot bypass it. Anti-limit still helps providers whose limits are per-IP.
 
 ---
@@ -365,6 +383,14 @@ Anti-limit / no-auth proxy rotation (stored in `providerStrategies`):
 Environment (model catalog):
 ```env
 MODEL_CATALOG_SYNC=off   # disable automatic daily sync if needed
+```
+
+Environment (request queue, optional):
+```env
+REQUEST_LIMIT_PER_MINUTE=60
+REQUEST_MAX_CONCURRENCY=32
+REQUEST_QUEUE_MAX=200
+REQUEST_QUEUE_MAX_WAIT_MS=60000
 ```
 
 ---
