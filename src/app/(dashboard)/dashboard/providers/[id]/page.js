@@ -141,8 +141,6 @@ export default function ProviderDetailPage() {
   const [syncModelsError, setSyncModelsError] = useState("");
   const [syncModelsDiff, setSyncModelsDiff] = useState(null);
   const [syncModelsSelection, setSyncModelsSelection] = useState({});
-  // Auto Anti-Limit state (per-provider, stored in providerStrategies[providerId].antiLimit)
-  const [antiLimitEnabled, setAntiLimitEnabled] = useState(false);
   // Last recorded upstream 429 reset time for this provider (from Retry-After)
   const [providerLimitState, setProviderLimitState] = useState(null);
 
@@ -411,7 +409,6 @@ export default function ProviderDetailPage() {
       const override = (settingsData.providerStrategies || {})[providerId] || {};
       setProviderStrategy(override.fallbackStrategy || null);
       setProviderStickyLimit(override.stickyRoundRobinLimit != null ? String(override.stickyRoundRobinLimit) : "1");
-      setAntiLimitEnabled(override.antiLimit === true);
       // Load per-provider thinking config
       const thinkingCfg = (settingsData.providerThinking || {})[providerId] || {};
       setThinkingMode(thinkingCfg.mode || "auto");
@@ -502,30 +499,6 @@ export default function ProviderDetailPage() {
   const handleStickyLimitChange = (value) => {
     setProviderStickyLimit(value);
     saveProviderStrategy("round-robin", value);
-  };
-
-  // Auto Anti-Limit: when a request is rate-limited (429/403/503), the router
-  // rotates to another proxy pool for the same provider and retries.
-  const handleAntiLimitToggle = async (enabled) => {
-    setAntiLimitEnabled(enabled);
-    try {
-      const settingsRes = await fetch("/api/settings", { cache: "no-store" });
-      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
-      const current = settingsData.providerStrategies || {};
-      const override = { ...(current[providerId] || {}) };
-      if (enabled) override.antiLimit = true;
-      else delete override.antiLimit;
-      const updated = { ...current };
-      if (Object.keys(override).length === 0) delete updated[providerId];
-      else updated[providerId] = override;
-      await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerStrategies: updated }),
-      });
-    } catch (error) {
-      console.log("Error saving anti-limit setting:", error);
-    }
   };
 
   const saveThinkingConfig = async (mode) => {
@@ -2402,15 +2375,6 @@ export default function ProviderDetailPage() {
                   disabled={syncModelsBusy}
                 >
                   {syncModelsBusy ? "Scanning..." : "Sync Models"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant={antiLimitEnabled ? "primary" : "secondary"}
-                  icon="shield"
-                  onClick={() => handleAntiLimitToggle(!antiLimitEnabled)}
-                  title="Rotate proxy pool automatically when the provider is rate-limited (only helps IP-based limits)"
-                >
-                  {antiLimitEnabled ? "Auto Anti-Limit: ON" : "Auto Anti-Limit: OFF"}
                 </Button>
                 {providerLimitState?.limited && providerLimitState?.resetLabel && (
                   <Badge variant="error" icon="schedule" size="sm">

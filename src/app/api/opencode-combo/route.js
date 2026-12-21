@@ -346,6 +346,23 @@ export async function POST(request) {
       return NextResponse.json({ ok: true, servers: results });
     }
 
+    // Clear recorded limit gate on a specific bridge server (DELETE /bridge/limit)
+    if (body.action === "clear-limit" && body.serverId) {
+      const settings = await getSettings();
+      const cfg = normalizeConfig(settings.opencodeCombo);
+      const target = cfg.servers.find((s) => s.id === body.serverId);
+      if (!target?.baseUrl) return NextResponse.json({ ok: false, error: "Server not found" }, { status: 404 });
+      const v1 = normalizeBridgeBaseUrl(target.baseUrl);
+      const origin = v1.replace(/\/v1$/, "");
+      const res = await fetch(`${origin}/bridge/limit`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${target.apiKey || ""}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(6000),
+      });
+      const data = await res.json().catch(() => ({}));
+      return NextResponse.json({ ok: res.ok, ...data });
+    }
+
     if (body.action !== "test") return NextResponse.json({ error: "Unknown action" }, { status: 400 });
 
     let apiKey = String(body.apiKey || "").trim();

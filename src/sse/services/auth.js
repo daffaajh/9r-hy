@@ -81,19 +81,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       const settings = await getSettings();
       const override = (settings.providerStrategies || {})[providerId] || {};
       const strategy = override.rotateStrategy || "none";
-      const antiLimit = override.antiLimit === true;
-      const excludeProxy = new Set(options?.excludeProxyPoolIds || []);
       let pickedId = override.proxyPoolId || null;
-      if (strategy !== "none" || antiLimit) {
+      if (strategy !== "none") {
         const allPools = await getProxyPools({ isActive: true });
-        let poolIds = allPools.filter(p => p.proxyUrl).map(p => p.id);
-        // Anti-limit: skip pools that already failed during this request.
-        if (antiLimit && excludeProxy.size > 0) {
-          const remaining = poolIds.filter((id) => !excludeProxy.has(id));
-          if (remaining.length > 0) poolIds = remaining;
-        }
+        const poolIds = allPools.filter(p => p.proxyUrl).map(p => p.id);
         if (poolIds.length > 0) {
-          pickedId = strategy !== "none" ? pickProxyPoolId(poolIds, strategy, providerId) : poolIds[0];
+          pickedId = pickProxyPoolId(poolIds, strategy, providerId);
         }
       }
       const resolvedProxy = await resolveConnectionProxyConfig({ proxyPoolId: pickedId || "" });

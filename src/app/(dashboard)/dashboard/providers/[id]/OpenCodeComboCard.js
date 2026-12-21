@@ -59,7 +59,7 @@ export default function OpenCodeComboCard({ providerId }) {
   const [notice, setNotice] = useState("");
 
   // Read each bridge server's own limit state (/bridge/status, SQLite-backed).
-  const checkLimits = async (list) => {
+  const checkLimits = useCallback(async (list) => {
     const targets = (list || []).filter((s) => s.baseUrl);
     if (targets.length === 0) return;
     try {
@@ -73,6 +73,22 @@ export default function OpenCodeComboCard({ providerId }) {
     } catch {
       // status check is best-effort
     }
+  }, [providerId]);
+
+  const clearServerLimit = async (server) => {
+    try {
+      const res = await fetch(`/api/opencode-combo?provider=${encodeURIComponent(providerId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clear-limit", serverId: server.id }),
+      });
+      if (res.ok) {
+        setNotice(`Limit gate untuk ${server.name || "server"} berhasil di-reset.`);
+        await checkLimits(servers);
+      }
+    } catch {
+      // ignore
+    }
   };
 
   const load = useCallback(async () => {
@@ -81,8 +97,9 @@ export default function OpenCodeComboCard({ providerId }) {
       const res = await fetch(`/api/opencode-combo?provider=${encodeURIComponent(providerId)}`, { cache: "no-store" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to load OpenCode Combo");
+      const mapped = mapServers(data.servers);
       setEnabled(data.enabled === true);
-      setServers(mapServers(data.servers));
+      setServers(mapped);
       setModelGroups(data.models || []);
       setExcludedModels(data.excludedModels || []);
       setCombo(data.combo || null);
@@ -92,11 +109,20 @@ export default function OpenCodeComboCard({ providerId }) {
     } finally {
       setLoading(false);
     }
-  }, [providerId]);
+  }, [providerId, checkLimits]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  // Periodically refresh per-server limit reset timers every 60s while enabled
+  useEffect(() => {
+    if (!enabled || servers.length === 0) return;
+    const timer = setInterval(() => {
+      checkLimits(servers);
+    }, 60000);
+    return () => clearInterval(timer);
+  }, [enabled, servers, checkLimits]);
 
   const save = async (nextEnabled, nextServers, nextExcluded = excludedModels) => {
     setSaving(true);
@@ -114,8 +140,9 @@ export default function OpenCodeComboCard({ providerId }) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to save OpenCode Combo");
+      const mapped = mapServers(data.servers);
       setEnabled(data.enabled === true);
-      setServers(mapServers(data.servers));
+      setServers(mapped);
       setModelGroups(data.models || []);
       setExcludedModels(data.excludedModels || []);
       setCombo(data.combo || null);
@@ -294,10 +321,20 @@ export default function OpenCodeComboCard({ providerId }) {
                       if (!lim.ok) return <Badge variant="warning" size="sm">{lim.error || "unreachable"}</Badge>;
                       if (lim.limit?.limited) {
                         return (
-                          <Badge variant="error" size="sm" icon="schedule">
-                            Limit: {formatResetLabel(lim.limit.resetsAt)}
-                            {lim.limit.remainingSeconds ? ` · ${formatRemaining(lim.limit.remainingSeconds)}` : ""}
-                          </Badge>
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant="error" size="sm" icon="schedule">
+                              Limit reset: {formatResetLabel(lim.limit.resetsAt)}
+                              {lim.limit.remainingSeconds ? ` · ${formatRemaining(lim.limit.remainingSeconds)}` : ""}
+                            </Badge>
+                            <button
+                              type="button"
+                              onClick={() => clearServerLimit(server)}
+                              className="rounded border border-border px-1.5 py-0.5 text-[10px] text-text-muted hover:border-primary/40 hover:text-primary"
+                              title="Clear limit gate on this bridge server"
+                            >
+                              Reset
+                            </button>
+                          </div>
                         );
                       }
                       return <Badge variant="success" size="sm">No limit</Badge>;
