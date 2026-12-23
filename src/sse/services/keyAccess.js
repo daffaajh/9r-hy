@@ -275,6 +275,29 @@ export function keyAccessDeniedResponse(ctx, requested) {
   return errorResponse(HTTP_STATUS.FORBIDDEN, keyAccessDeniedMessage(requested));
 }
 
+async function areComboMembersAllowed(ctx, comboModels, visited = new Set()) {
+  if (!Array.isArray(comboModels) || comboModels.length === 0) return false;
+  for (const member of comboModels) {
+    const memberStr = typeof member === "string" ? member : member?.model;
+    if (!memberStr) return false;
+    const key = lower(memberStr);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const nested = await getComboModels(memberStr);
+    if (nested) {
+      const sets = await getAllowSets(ctx);
+      if (!sets.combos.has(key) && !(await areComboMembersAllowed(ctx, nested, visited))) {
+        return false;
+      }
+      continue;
+    }
+    if (!(await isModelStringAllowed(ctx, memberStr))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Gate for endpoints whose `model` may be a combo or a model (chat, image, tts).
  * Call with the requested string BEFORE combo expansion.
@@ -286,9 +309,11 @@ export async function enforceKeyAccess(ctx, requested) {
   if (!ctx.restricted) return null;
   if (typeof requested !== "string" || !requested) return keyAccessDeniedResponse(ctx, String(requested ?? ""));
   const sets = await getAllowSets(ctx);
+  const reqLower = lower(requested);
+  if (sets.exact.has(reqLower)) return null;
   const comboModels = await getComboModels(requested);
   const allowed = comboModels
-    ? sets.combos.has(lower(requested))
+    ? (sets.combos.has(reqLower) || await areComboMembersAllowed(ctx, comboModels))
     : await isModelStringAllowed(ctx, requested);
   return allowed ? null : keyAccessDeniedResponse(ctx, requested);
 }
@@ -357,7 +382,14 @@ export async function filterModelsListForKey(ctx, list) {
       continue;
     }
     if (entry.owned_by === KEY_ACCESS_COMBO_OWNER) {
-      if (sets.combos.has(lower(entry.id))) out.push(entry);
+      if (sets.combos.has(lower(entry.id))) {
+        out.push(entry);
+      } else {
+        const comboModels = await getComboModels(entry.id);
+        if (comboModels && await areComboMembersAllowed(ctx, comboModels)) {
+          out.push(entry);
+        }
+      }
       continue;
     }
     const info = await getModelInfo(entry.id);
