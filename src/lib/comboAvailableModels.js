@@ -55,7 +55,7 @@ export async function getComboAvailableModels() {
     const alias = getProviderAlias(providerId);
     const info = AI_PROVIDERS[providerId] || {};
     const registered = (customModels || [])
-      .filter((m) => m && m.providerAlias === providerId && m.id)
+      .filter((m) => m && (m.providerAlias === providerId || m.providerAlias === alias) && m.id)
       .map((m) => ({
         id: m.id,
         name: m.name || m.id,

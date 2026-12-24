@@ -151,6 +151,7 @@ export default function ModelSelectModal({
   const zedConnectionIds = liveConnectionIdsByProvider.zed;
   const claudeConnectionIds = liveConnectionIdsByProvider.claude;
   const commandcodeConnectionIds = liveConnectionIdsByProvider.commandcode;
+  const kilocodeConnectionIds = liveConnectionIdsByProvider.kilocode;
 
   const cursorModels = useLiveProviderModels(isOpen, cursorConnectionIds, "Cursor");
   const clineModels = useLiveProviderModels(isOpen, clineConnectionIds, "Cline");
@@ -158,6 +159,26 @@ export default function ModelSelectModal({
   const zedModels = useLiveProviderModels(isOpen, zedConnectionIds, "Zed");
   const claudeModels = useLiveProviderModels(isOpen, claudeConnectionIds, "Claude");
   const commandcodeModels = useLiveProviderModels(isOpen, commandcodeConnectionIds, "CommandCode");
+  const [kilocodeModels, setKilocodeModels] = useState([]);
+
+  useEffect(() => {
+    if (!isOpen || !kilocodeConnectionIds?.length) {
+      setKilocodeModels([]);
+      return undefined;
+    }
+    let cancelled = false;
+    fetch("/api/providers/kilo/free-models", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const list = Array.isArray(data?.models) ? data.models : [];
+        setKilocodeModels(list.filter((m) => m?.id));
+      })
+      .catch(() => {
+        if (!cancelled) setKilocodeModels([]);
+      });
+    return () => { cancelled = true; };
+  }, [isOpen, kilocodeConnectionIds]);
 
 
   const fetchCombos = async () => {
@@ -238,6 +259,7 @@ export default function ModelSelectModal({
       zed: zedModels,
       claude: claudeModels,
       commandcode: commandcodeModels,
+      kilocode: kilocodeModels,
     };
 
     // Kinds where the provider IS the model (no per-model selection needed)
@@ -309,7 +331,7 @@ export default function ModelSelectModal({
             value: fullModel,
           }));
         const customRegisteredModels = customModels
-          .filter((m) => m.providerAlias === alias)
+          .filter((m) => m.providerAlias === alias || m.providerAlias === providerId)
           .map((m) => ({
             id: m.id,
             name: m.name || m.id,
@@ -335,12 +357,13 @@ export default function ModelSelectModal({
             if (supports) combined = [{ id: providerId, name: providerInfo.name, value: alias }];
           }
         } else {
-          // LLM/null kind: merge hardcoded models (e.g. mimo-free → mimo-auto) with user-added models
+          // LLM/null kind: merge live/hardcoded models (e.g. kilocode free models, mimo-free → mimo-auto) with user-added models
+          const liveProviderModels = liveModelsByProvider[providerId] || [];
           const registeredLlms = customRegisteredModels.filter((m) => !getModelKind(m) || getModelKind(m) === "llm");
           const seen = new Set([...aliasModels, ...registeredLlms].map((m) => m.value));
-          const hardcoded = getModelsByProviderId(providerId)
+          const hardcoded = (liveProviderModels.length > 0 ? liveProviderModels : getModelsByProviderId(providerId))
             .filter((m) => !getModelKind(m) || getModelKind(m) === "llm")
-            .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m) }))
+            .map((m) => ({ id: m.id, name: m.name || m.id, value: `${alias}/${m.id}`, kind: getModelKind(m) }))
             .filter((m) => !seen.has(m.value));
           combined = [...registeredLlms, ...aliasModels.filter((m) => !registeredLlms.some((registered) => registered.value === m.value)), ...hardcoded];
         }
@@ -470,7 +493,7 @@ export default function ModelSelectModal({
     });
 
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels]);
+  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, kilocodeModels]);
 
   // Callers that have a server-built catalog (the Combo page) can pass it in so
   // every provider with an active API-key/OAuth connection is offered. Merge it
