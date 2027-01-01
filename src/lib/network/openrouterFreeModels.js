@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { resolveDataDir } from "@/lib/dataPaths";
 
 const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
 const DAILY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (1x per day)
@@ -9,7 +8,10 @@ const SCHEDULER_SYMBOL = Symbol.for("9router.openrouterOAuthFreeModelsScheduler"
 
 function getCacheFilePath() {
   try {
-    return path.join(resolveDataDir(), "openrouter-oauth-free-models.json");
+    const dataDir = process.env.DATA_DIR
+      ? path.resolve(process.env.DATA_DIR)
+      : path.join(process.cwd(), "data");
+    return path.join(dataDir, "openrouter-oauth-free-models.json");
   } catch {
     return null;
   }
