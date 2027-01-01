@@ -102,3 +102,7 @@ graphify-out/*
 start-dev-silent.cjs
 debug.log
 .scratch/
+
+# Go Edge Sidecar binaries
+bin/9r-go-router
+bin/9r-go-router.exe

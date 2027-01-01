@@ -25,5 +25,8 @@ export async function register() {
 
     const { startAutoBackupScheduler } = await import("@/lib/backup/autoBackup.js");
     startAutoBackupScheduler();
+
+    const { startOpenRouterFreeModelsScheduler } = await import("@/lib/network/openrouterFreeModels.js");
+    startOpenRouterFreeModelsScheduler();
   }
 }

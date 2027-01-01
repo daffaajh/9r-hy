@@ -17,6 +17,7 @@ import { resolveClineModels, resolveClinepassModels } from "open-sse/services/cl
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
+import { getOpenRouterFreeModels } from "@/lib/network/openrouterFreeModels";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
@@ -316,6 +317,18 @@ const PROVIDER_MODELS_CONFIG = {
   },
   openai: createOpenAIModelsConfig("https://api.openai.com/v1/models"),
   openrouter: createOpenAIModelsConfig("https://openrouter.ai/api/v1/models"),
+  "openrouter-oauth": {
+    customResolver: async () => {
+      const result = await getOpenRouterFreeModels({ force: true });
+      if (result?.models?.length) {
+        return { models: result.models, warning: result.warning };
+      }
+      return {
+        models: getStaticProviderModels("openrouter-oauth"),
+        warning: "OpenRouter returned no free models; falling back to static catalog.",
+      };
+    },
+  },
   // Kilo Code proxies the OpenRouter catalog via its gateway. The /models
   // endpoint is public (no auth needed), so no token guard is required.
   kilocode: {

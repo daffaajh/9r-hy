@@ -23,6 +23,17 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Setup Go 1.22
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build Go Edge Sidecar
+        working-directory: go-router
+        run: |
+          mkdir -p ../bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../bin/9r-go-router .
+
       - name: Build Next.js standalone (Turbopack)
         env:
           NODE_OPTIONS: "--max-old-space-size=4096"

@@ -34,6 +34,7 @@ import minimaxCode from "./minimax-code.js";
 import minimaxCodeGlobal from "./minimax-code-global.js";
 import nous from "./nous.js";
 import opencodeConsole from "./opencode-console.js";
+import openrouterOAuth from "./openrouter-oauth.js";
 
 // Provider configurations
 const PROVIDERS = {
@@ -69,6 +70,7 @@ const PROVIDERS = {
   // Go and Zen bill through the same OpenCode Console account.
   "opencode-go": opencodeConsole,
   "opencode-zen": opencodeConsole,
+  "openrouter-oauth": openrouterOAuth,
 };
 
 export { PROVIDERS };

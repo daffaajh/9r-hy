@@ -116,6 +116,13 @@ const OAUTH_TEST_CONFIG = {
     authHeader: "Authorization",
     authPrefix: "Bearer ",
   },
+  "openrouter-oauth": {
+    url: "https://openrouter.ai/api/v1/auth/key",
+    method: "GET",
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    refreshable: false,
+  },
   cline: { refreshable: true },
   gitlab: {
     // Test by hitting the GitLab user API — requires api or read_user scope

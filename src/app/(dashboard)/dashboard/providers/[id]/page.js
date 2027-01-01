@@ -353,13 +353,19 @@ export default function ProviderDetailPage() {
     }
   }, []);
 
-  // Fetch free models from Kilo API for kilocode provider
+  // Fetch live free models for kilocode and openrouter-oauth (24h cached daily sync)
   useEffect(() => {
-    if (providerId !== "kilocode") return;
-    fetch("/api/providers/kilo/free-models")
-      .then((res) => res.json())
-      .then((data) => { if (data.models?.length) setKiloFreeModels(data.models); })
-      .catch(() => {});
+    if (providerId === "kilocode") {
+      fetch("/api/providers/kilo/free-models")
+        .then((res) => res.json())
+        .then((data) => { if (data.models?.length) setKiloFreeModels(data.models); })
+        .catch(() => {});
+    } else if (providerId === "openrouter-oauth") {
+      fetch("/api/providers/openrouter-oauth/free-models")
+        .then((res) => res.json())
+        .then((data) => { if (data.models?.length) setKiloFreeModels(data.models); })
+        .catch(() => {});
+    }
   }, [providerId]);
 
   // Poll the last recorded upstream 429 reset time (OpenCode free has no usage API,

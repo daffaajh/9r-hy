@@ -152,6 +152,7 @@ export default function ModelSelectModal({
   const claudeConnectionIds = liveConnectionIdsByProvider.claude;
   const commandcodeConnectionIds = liveConnectionIdsByProvider.commandcode;
   const kilocodeConnectionIds = liveConnectionIdsByProvider.kilocode;
+  const openrouterOAuthConnectionIds = liveConnectionIdsByProvider["openrouter-oauth"];
 
   const cursorModels = useLiveProviderModels(isOpen, cursorConnectionIds, "Cursor");
   const clineModels = useLiveProviderModels(isOpen, clineConnectionIds, "Cline");
@@ -160,6 +161,7 @@ export default function ModelSelectModal({
   const claudeModels = useLiveProviderModels(isOpen, claudeConnectionIds, "Claude");
   const commandcodeModels = useLiveProviderModels(isOpen, commandcodeConnectionIds, "CommandCode");
   const [kilocodeModels, setKilocodeModels] = useState([]);
+  const [openrouterOAuthModels, setOpenrouterOAuthModels] = useState([]);
 
   useEffect(() => {
     if (!isOpen || !kilocodeConnectionIds?.length) {
@@ -179,6 +181,25 @@ export default function ModelSelectModal({
       });
     return () => { cancelled = true; };
   }, [isOpen, kilocodeConnectionIds]);
+
+  useEffect(() => {
+    if (!isOpen || !openrouterOAuthConnectionIds?.length) {
+      setOpenrouterOAuthModels([]);
+      return undefined;
+    }
+    let cancelled = false;
+    fetch("/api/providers/openrouter-oauth/free-models", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const list = Array.isArray(data?.models) ? data.models : [];
+        setOpenrouterOAuthModels(list.filter((m) => m?.id));
+      })
+      .catch(() => {
+        if (!cancelled) setOpenrouterOAuthModels([]);
+      });
+    return () => { cancelled = true; };
+  }, [isOpen, openrouterOAuthConnectionIds]);
 
 
   const fetchCombos = async () => {
@@ -260,6 +281,7 @@ export default function ModelSelectModal({
       claude: claudeModels,
       commandcode: commandcodeModels,
       kilocode: kilocodeModels,
+      "openrouter-oauth": openrouterOAuthModels,
     };
 
     // Kinds where the provider IS the model (no per-model selection needed)
@@ -493,7 +515,7 @@ export default function ModelSelectModal({
     });
 
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, kilocodeModels]);
+  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, kilocodeModels, openrouterOAuthModels]);
 
   // Callers that have a server-built catalog (the Combo page) can pass it in so
   // every provider with an active API-key/OAuth connection is offered. Merge it

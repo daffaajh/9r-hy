@@ -20,6 +20,7 @@ import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
+import { getOpenRouterFreeModels } from "@/lib/network/openrouterFreeModels.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
@@ -72,6 +73,14 @@ function comboSeatCapabilities(seat) {
 // Adding a provider here makes /v1/models prefer the live catalog for it.
 const LIVE_MODEL_RESOLVERS = {
   minimax: (conn) => resolveMiniMaxModels(conn),
+  "openrouter-oauth": async () => {
+    try {
+      const res = await getOpenRouterFreeModels({ force: false });
+      return res?.models?.length ? { models: res.models } : null;
+    } catch {
+      return null;
+    }
+  },
   opencode: async (conn) => {
     try {
       const cache = globalThis._opencodeFreeModelsCache;

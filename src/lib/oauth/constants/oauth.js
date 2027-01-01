@@ -108,6 +108,9 @@ export const KIMI_CODING_CONFIG = KIMI_CONFIG;
 // KiloCode OAuth Configuration (Custom Device Auth Flow)
 export const KILOCODE_CONFIG = { ...PROVIDER_OAUTH["kilocode"] };
 
+// OpenRouter OAuth Configuration (Authorization Code Flow with PKCE)
+export const OPENROUTER_OAUTH_CONFIG = { ...PROVIDER_OAUTH["openrouter-oauth"] };
+
 // Cline OAuth Configuration (Local Callback Flow via app.cline.bot)
 export const CLINE_CONFIG = { ...PROVIDER_OAUTH["cline"] };
 
@@ -272,4 +275,5 @@ export const PROVIDERS = {
   GLM: "glm",
   ZED: "zed",
   NOUS: "nous",
+  OPENROUTER_OAUTH: "openrouter-oauth",
 };
