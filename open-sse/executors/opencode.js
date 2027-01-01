@@ -531,7 +531,42 @@ export class OpenCodeExecutor extends BaseExecutor {
           // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
           { proxyCapable: true }
         );
-    const run = () => super.execute({ ...args, credentials, ...(directFetch ? { directFetch } : {}) });
+    const bridgeHeaderTimeoutMs = Math.max(5000, Number(process.env.OPENCODE_BRIDGE_TIMEOUT_MS) || 15_000);
+    const run = async () => {
+      if (!isBridge) {
+        return super.execute({ ...args, credentials, ...(directFetch ? { directFetch } : {}) });
+      }
+      // Strict initial-response timeout for OpenCode bridges so a hanging bridge
+      // fails fast in 15s (instead of 45s) and immediately rotates to the next bridge/model.
+      const bridgeCtrl = new AbortController();
+      let timedOut = false;
+      const onClientAbort = () => bridgeCtrl.abort();
+      if (args.signal?.aborted) bridgeCtrl.abort();
+      else args.signal?.addEventListener?.("abort", onClientAbort, { once: true });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        bridgeCtrl.abort();
+      }, bridgeHeaderTimeoutMs);
+      try {
+        return await super.execute({ ...args, credentials, signal: bridgeCtrl.signal });
+      } catch (err) {
+        if (timedOut && !args.signal?.aborted) {
+          return {
+            response: new Response(
+              JSON.stringify({ error: { message: `OpenCode bridge timeout (${bridgeHeaderTimeoutMs}ms)`, type: "timeout" } }),
+              { status: 504, headers: { "Content-Type": "application/json" } }
+            ),
+            url: this.buildUrl(args.model, args.stream, 0, credentials),
+            headers: {},
+            transformedBody: args.body,
+          };
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        args.signal?.removeEventListener?.("abort", onClientAbort);
+      }
+    };
 
     // The free lane sheds load with 429 "The inference service is overloaded.
     // Please try again later." even after the request passes the TLS gate, and
