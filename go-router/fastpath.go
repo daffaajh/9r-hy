@@ -15,13 +15,15 @@ import (
 )
 
 const (
-	fastPathEdgeHeaderValue = "go-fastpath"
-	maxFastPathBodyBytes    = 8 * 1024 * 1024 // 8 MB
-	unsupportedProxyMarker  = "__unsupported_proxy__"
-	usageEndpointPath       = "/api/internal/go-usage"
-	usageChannelCapacity    = 512
-	usageBatchSize          = 20
-	usageFlushInterval      = 2 * time.Second
+	fastPathEdgeHeaderValue      = "go-fastpath"
+	fastPathComboEdgeHeaderValue = "go-fastpath-combo"
+	maxFastPathBodyBytes         = 8 * 1024 * 1024 // 8 MB
+	maxAccountFailoverAttempts   = 3
+	unsupportedProxyMarker       = "__unsupported_proxy__"
+	usageEndpointPath            = "/api/internal/go-usage"
+	usageChannelCapacity         = 512
+	usageBatchSize               = 20
+	usageFlushInterval           = 2 * time.Second
 )
 
 // UsageEvent represents a single fast-path completion recorded asynchronously.
@@ -47,6 +49,7 @@ type UsageEvent struct {
 // FastPathStats holds atomic counters for /__go_health.
 type FastPathStats struct {
 	Hits      int64
+	ComboHits int64
 	Fallbacks int64
 }
 
@@ -62,7 +65,9 @@ type FastPathHandler struct {
 	rrCounters      sync.Map // providerKey (string) -> *atomic.Uint64
 
 	hits      atomic.Int64
+	comboHits atomic.Int64
 	fallbacks atomic.Int64
+	metrics   *MetricsTracker
 
 	usageCh     chan UsageEvent
 	usageClient *http.Client
@@ -76,6 +81,7 @@ func NewFastPathHandler(snapshots *SnapshotClient, upstreamURL, secret string) *
 		usageEndpoint:   base + usageEndpointPath,
 		secret:          secret,
 		directTransport: newDirectUpstreamTransport(nil),
+		metrics:         NewMetricsTracker(),
 		usageCh:         make(chan UsageEvent, usageChannelCapacity),
 		usageClient: &http.Client{
 			Timeout: 5 * time.Second,
@@ -103,8 +109,14 @@ func newDirectUpstreamTransport(proxyFunc func(*http.Request) (*url.URL, error))
 func (h *FastPathHandler) Stats() FastPathStats {
 	return FastPathStats{
 		Hits:      h.hits.Load(),
+		ComboHits: h.comboHits.Load(),
 		Fallbacks: h.fallbacks.Load(),
 	}
+}
+
+// Metrics returns the rolling latency/TPS and hourly UTC summary.
+func (h *FastPathHandler) Metrics() MetricsSummary {
+	return h.metrics.Summary()
 }
 
 // StartUsageBatcher runs the non-blocking background telemetry flusher until ctx is canceled.
@@ -268,8 +280,17 @@ func (h *FastPathHandler) TryHandle(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 
+	// Multimodal messages must go through Node (Vision / Capacity Adapter).
+	if rawMsgs, exists := payload["messages"]; exists && hasMultimodalMessages(rawMsgs) {
+		restoreBody()
+		return false
+	}
+
 	prefix, modelID, hasSlash := strings.Cut(modelStr, "/")
-	if !hasSlash || prefix == "" || modelID == "" {
+	if !hasSlash {
+		return h.tryHandleCombo(w, r, snap, payload, modelStr, apiKey, keyInfo, clientIP, restoreBody)
+	}
+	if prefix == "" || modelID == "" {
 		restoreBody()
 		return false
 	}
@@ -281,93 +302,236 @@ func (h *FastPathHandler) TryHandle(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 
-	// Multimodal messages must go through Node (Vision / Capacity Adapter).
-	if rawMsgs, exists := payload["messages"]; exists && hasMultimodalMessages(rawMsgs) {
+	start := time.Now()
+	res := h.tryProviderWithFailover(r, providerKey, prov, modelID, payload)
+	if res.clientDisconnected {
+		return true
+	}
+	if res.resp == nil {
+		if res.hadFailure {
+			h.fallbacks.Add(1)
+		}
 		restoreBody()
 		return false
 	}
 
-	// Pick account via atomic round-robin across provider's accounts.
-	account := h.pickAccount(providerKey, prov.Accounts)
-	if account.ProxyURL == unsupportedProxyMarker || account.Token == "" {
+	h.finishFastPathResponse(w, r, res.resp, start, fastPathEdgeHeaderValue, false, providerKey, prov, modelID, modelStr, res.account, apiKey, keyInfo, clientIP)
+	return true
+}
+
+type providerAttemptResult struct {
+	resp               *http.Response
+	account            AccountInfo
+	attempted          int
+	hadFailure         bool
+	clientDisconnected bool
+}
+
+func (h *FastPathHandler) tryHandleCombo(
+	w http.ResponseWriter,
+	r *http.Request,
+	snap *Snapshot,
+	payload map[string]json.RawMessage,
+	rawModel string,
+	apiKey string,
+	keyInfo ApiKeyInfo,
+	clientIP string,
+	restoreBody func(),
+) bool {
+	comboKey := strings.ToLower(strings.TrimSpace(rawModel))
+	combo, ok := snap.Combos[comboKey]
+	if !ok || len(combo.Models) == 0 {
 		restoreBody()
 		return false
 	}
 
-	transport, ok := h.transportForProxy(account.ProxyURL)
-	if !ok {
+	strategy := strings.ToLower(strings.TrimSpace(combo.Strategy))
+	if strategy == "fusion" || strategy == "smart" {
 		restoreBody()
 		return false
 	}
 
-	// Rewrite only the "model" field, preserving every other field untouched.
+	start := time.Now()
+	hadFailure := false
+
+	for _, entry := range combo.Models {
+		cPrefix, cModelID, cHasSlash := strings.Cut(strings.TrimSpace(entry), "/")
+		if !cHasSlash || cPrefix == "" || cModelID == "" {
+			if hadFailure {
+				h.fallbacks.Add(1)
+			}
+			restoreBody()
+			return false
+		}
+
+		providerKey := strings.ToLower(strings.TrimSpace(cPrefix))
+		prov, exists := snap.Providers[providerKey]
+		if !exists || prov.BaseURL == "" || len(prov.Accounts) == 0 {
+			// Respect combo priority order: fall back immediately to Node for non-OpenAI / unknown providers.
+			if hadFailure {
+				h.fallbacks.Add(1)
+			}
+			restoreBody()
+			return false
+		}
+
+		res := h.tryProviderWithFailover(r, providerKey, prov, cModelID, payload)
+		if res.clientDisconnected {
+			return true
+		}
+		if res.resp != nil {
+			if res.resp.StatusCode >= 200 && res.resp.StatusCode < 300 {
+				h.finishFastPathResponse(w, r, res.resp, start, fastPathComboEdgeHeaderValue, true, providerKey, prov, cModelID, rawModel, res.account, apiKey, keyInfo, clientIP)
+				return true
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.resp.Body, 4096))
+			_ = res.resp.Body.Close()
+			h.fallbacks.Add(1)
+			restoreBody()
+			return false
+		}
+
+		if res.attempted == 0 {
+			// No eligible accounts on this provider (e.g. unsupported proxy) -> preserve order via Node.
+			if hadFailure {
+				h.fallbacks.Add(1)
+			}
+			restoreBody()
+			return false
+		}
+		if res.hadFailure {
+			hadFailure = true
+		}
+	}
+
+	if hadFailure {
+		h.fallbacks.Add(1)
+	}
+	restoreBody()
+	return false
+}
+
+func (h *FastPathHandler) tryProviderWithFailover(
+	r *http.Request,
+	providerKey string,
+	prov ProviderInfo,
+	modelID string,
+	payload map[string]json.RawMessage,
+) providerAttemptResult {
 	modelBytes, err := json.Marshal(modelID)
 	if err != nil {
-		restoreBody()
-		return false
+		return providerAttemptResult{}
 	}
 	payload["model"] = modelBytes
 	rewrittenBody, err := json.Marshal(payload)
 	if err != nil {
-		restoreBody()
-		return false
+		return providerAttemptResult{}
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, prov.BaseURL, bytes.NewReader(rewrittenBody))
-	if err != nil {
-		restoreBody()
-		return false
+	numAccounts := len(prov.Accounts)
+	if numAccounts == 0 {
+		return providerAttemptResult{}
 	}
-	upReq.Header.Set("Content-Type", "application/json")
-	upReq.Header.Set("Accept-Encoding", "identity")
-	upReq.Header.Set("Authorization", "Bearer "+account.Token)
-	for k, v := range prov.Headers {
-		if k != "" {
-			upReq.Header.Set(k, v)
+	maxAttempts := numAccounts
+	if maxAttempts > maxAccountFailoverAttempts {
+		maxAttempts = maxAccountFailoverAttempts
+	}
+
+	startOffset := h.nextAccountOffset(providerKey, numAccounts)
+	var result providerAttemptResult
+
+	for i := 0; i < numAccounts && result.attempted < maxAttempts; i++ {
+		account := prov.Accounts[(startOffset+i)%numAccounts]
+		if account.ProxyURL == unsupportedProxyMarker || account.Token == "" {
+			continue
 		}
-	}
-	for k, v := range account.ExtraHeaders {
-		if k != "" {
-			upReq.Header.Set(k, v)
+		transport, ok := h.transportForProxy(account.ProxyURL)
+		if !ok {
+			continue
 		}
-	}
 
-	start := time.Now()
-	upResp, err := transport.RoundTrip(upReq)
-	if err != nil {
-		// If client already disconnected, stop here without hitting Node.
-		if r.Context().Err() != nil {
-			return true
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, prov.BaseURL, bytes.NewReader(rewrittenBody))
+		if err != nil {
+			continue
 		}
-		h.fallbacks.Add(1)
-		restoreBody()
-		return false
+		upReq.Header.Set("Content-Type", "application/json")
+		upReq.Header.Set("Accept-Encoding", "identity")
+		upReq.Header.Set("Authorization", "Bearer "+account.Token)
+		for k, v := range prov.Headers {
+			if k != "" {
+				upReq.Header.Set(k, v)
+			}
+		}
+		for k, v := range account.ExtraHeaders {
+			if k != "" {
+				upReq.Header.Set(k, v)
+			}
+		}
+
+		result.attempted++
+		upResp, err := transport.RoundTrip(upReq)
+		if err != nil {
+			if r.Context().Err() != nil {
+				result.clientDisconnected = true
+				return result
+			}
+			result.hadFailure = true
+			continue
+		}
+
+		if shouldFallbackStatus(upResp.StatusCode) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
+			_ = upResp.Body.Close()
+			result.hadFailure = true
+			continue
+		}
+
+		result.resp = upResp
+		result.account = account
+		return result
 	}
 
-	// Upstream auth/rate-limit/5xx errors fall back transparently to Node before writing headers.
-	if shouldFallbackStatus(upResp.StatusCode) {
-		_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
-		_ = upResp.Body.Close()
-		h.fallbacks.Add(1)
-		restoreBody()
-		return false
-	}
+	return result
+}
 
+func (h *FastPathHandler) finishFastPathResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	upResp *http.Response,
+	start time.Time,
+	edgeHeader string,
+	isCombo bool,
+	providerKey string,
+	prov ProviderInfo,
+	modelID string,
+	rawModel string,
+	account AccountInfo,
+	apiKey string,
+	keyInfo ApiKeyInfo,
+	clientIP string,
+) {
 	defer upResp.Body.Close()
 
-	// Copy non-hop-by-hop headers, ensure CORS header, and stamp go-fastpath header.
+	// Copy non-hop-by-hop headers, ensure CORS header, and stamp edge header.
 	copyResponseHeaders(w.Header(), upResp.Header)
 	if w.Header().Get("Access-Control-Allow-Origin") == "" {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
-	w.Header().Set(edgeHeaderName, fastPathEdgeHeaderValue)
+	w.Header().Set(edgeHeaderName, edgeHeader)
 	w.WriteHeader(upResp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
 	isSSE := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 	bytesOut, promptTokens, completionTokens := streamWithImmediateFlushAndUsage(w, upResp.Body, flusher, isSSE)
 
+	elapsed := time.Since(start)
+	latencyMs := float64(elapsed.Microseconds()) / 1000.0
+	h.metrics.Record(latencyMs, completionTokens, elapsed.Seconds())
+
 	h.hits.Add(1)
+	if isCombo {
+		h.comboHits.Add(1)
+	}
 
 	provID := prov.ID
 	if provID == "" {
@@ -377,7 +541,7 @@ func (h *FastPathHandler) TryHandle(w http.ResponseWriter, r *http.Request) bool
 		Timestamp:        time.Now().UnixMilli(),
 		Provider:         provID,
 		Model:            modelID,
-		RawModel:         modelStr,
+		RawModel:         rawModel,
 		ConnectionID:     account.ID,
 		AccountName:      account.Name,
 		ApiKey:           apiKey,
@@ -388,16 +552,14 @@ func (h *FastPathHandler) TryHandle(w http.ResponseWriter, r *http.Request) bool
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		Status:           upResp.StatusCode,
-		DurationMS:       time.Since(start).Milliseconds(),
+		DurationMS:       elapsed.Milliseconds(),
 		BytesOut:         bytesOut,
 	})
-
-	return true
 }
 
-func (h *FastPathHandler) pickAccount(providerKey string, accounts []AccountInfo) AccountInfo {
-	if len(accounts) == 1 {
-		return accounts[0]
+func (h *FastPathHandler) nextAccountOffset(providerKey string, n int) int {
+	if n <= 1 {
+		return 0
 	}
 	val, ok := h.rrCounters.Load(providerKey)
 	if !ok {
@@ -406,7 +568,7 @@ func (h *FastPathHandler) pickAccount(providerKey string, accounts []AccountInfo
 	}
 	counter := val.(*atomic.Uint64)
 	idx := counter.Add(1) - 1
-	return accounts[idx%uint64(len(accounts))]
+	return int(idx % uint64(n))
 }
 
 func (h *FastPathHandler) transportForProxy(proxyURL string) (*http.Transport, bool) {

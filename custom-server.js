@@ -161,6 +161,7 @@ function configureGoSidecarIfEnabled() {
       ? envInternalPort
       : defaultInternalPort;
 
+  process.env.GO_PUBLIC_PORT = String(resolvedPublicPort);
   process.env.PORT = String(internalPort);
   process.env.HOSTNAME = "127.0.0.1";
 

@@ -17,6 +17,192 @@ const TopModelsChart = dynamic(
 
 const fmt = (n) => new Intl.NumberFormat().format(n || 0);
 const fmtCost = (n) => `$${(n || 0).toFixed(2)}`;
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// Performance & Traffic Insights Row (Avg Latency, Peak Hour, Avg Speed)
+function PerformanceInsightsRow() {
+  const [metrics, setMetrics] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+
+    const fetchMetrics = async () => {
+      try {
+        const res = await fetch("/api/home/metrics", { cache: "no-store" });
+        if (res.ok && active) {
+          const data = await res.json();
+          setMetrics(data);
+        }
+      } catch (err) {
+        console.error("Failed to fetch home metrics:", err);
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    fetchMetrics();
+    const interval = setInterval(fetchMetrics, 30000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  const hourlyUtc = metrics?.hourlyUtc;
+  const peakInfo = useMemo(() => {
+    const hourlyLocal = Array(24).fill(0);
+    if (Array.isArray(hourlyUtc) && hourlyUtc.length === 24) {
+      const offsetHours = Math.round(new Date().getTimezoneOffset() / 60);
+      for (let utcHour = 0; utcHour < 24; utcHour++) {
+        const localHour = ((utcHour - offsetHours) % 24 + 24) % 24;
+        hourlyLocal[localHour] += Number(hourlyUtc[utcHour]) || 0;
+      }
+    }
+
+    let peakHour = 0;
+    let peakCount = 0;
+    for (let h = 0; h < 24; h++) {
+      if (hourlyLocal[h] > peakCount) {
+        peakCount = hourlyLocal[h];
+        peakHour = h;
+      }
+    }
+
+    return { hourlyLocal, peakHour, peakCount };
+  }, [hourlyUtc]);
+
+  if (loading) {
+    return (
+      <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3">
+        {[0, 1, 2].map((idx) => (
+          <Card key={idx} className="flex flex-col gap-2 p-4">
+            <div className="h-4 w-28 bg-surface-2 rounded animate-pulse" />
+            <div className="h-7 w-24 bg-surface-2 rounded animate-pulse" />
+            <div className="h-3 w-40 bg-surface-2 rounded animate-pulse" />
+          </Card>
+        ))}
+      </div>
+    );
+  }
+
+  const avgLatencyMs = Number(metrics?.avgLatencyMs) || 0;
+  const avgTps = Number(metrics?.avgTps) || 0;
+  const totalRequests7d = Number(metrics?.totalRequests7d) || 0;
+  const goRouter = metrics?.goRouter || {};
+  const totalFastPath = (Number(goRouter.fastPathHits) || 0) + (Number(goRouter.comboFastPathHits) || 0);
+  const { hourlyLocal, peakHour, peakCount } = peakInfo;
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3">
+      {/* Avg Latency */}
+      <Card className="flex min-w-0 flex-col justify-between gap-2 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-lg text-info">speed</span>
+            <span className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+              Avg Latency
+            </span>
+          </div>
+          {goRouter.active && (
+            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-medium text-text-muted tabular-nums">
+              Go Phase {goRouter.phase}
+            </span>
+          )}
+        </div>
+        <span className="text-xl font-bold text-text-main tabular-nums xl:text-2xl">
+          {avgLatencyMs > 0 ? `${fmt(avgLatencyMs)} ms` : "—"}
+        </span>
+        <span className="text-xs text-text-muted truncate">
+          {goRouter.active
+            ? `Go Phase ${goRouter.phase} · ${fmt(totalFastPath)} fast-path`
+            : metrics?.latencySource === "db"
+              ? "From recent completed requests"
+              : "Waiting for traffic samples"}
+        </span>
+      </Card>
+
+      {/* Jam Sibuk (Peak Hour) */}
+      <Card className="flex min-w-0 flex-col justify-between gap-2 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-lg text-warning">schedule</span>
+            <span className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+              Jam Sibuk (Peak Hour)
+            </span>
+          </div>
+          <span className="text-[10px] font-medium text-text-muted tabular-nums">
+            7d · {fmt(totalRequests7d)} req
+          </span>
+        </div>
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-xl font-bold text-text-main tabular-nums xl:text-2xl">
+            {peakCount > 0 ? `${pad2(peakHour)}:00 - ${pad2((peakHour + 1) % 24)}:00` : "—"}
+          </span>
+          {peakCount > 0 && (
+            <span className="text-xs font-medium text-text-muted tabular-nums">
+              {fmt(peakCount)} req
+            </span>
+          )}
+        </div>
+        {/* 24-hour compact sparkline */}
+        <div
+          className="mt-1 flex h-6 w-full items-end gap-[2px]"
+          aria-label="Hourly request distribution (local time)"
+        >
+          {hourlyLocal.map((count, hour) => {
+            const isPeak = peakCount > 0 && hour === peakHour;
+            const pct =
+              peakCount > 0 && count > 0
+                ? Math.max(16, Math.round((count / peakCount) * 100))
+                : 8;
+            return (
+              <div
+                key={hour}
+                title={`${pad2(hour)}:00 - ${pad2((hour + 1) % 24)}:00 · ${fmt(count)} req`}
+                className={`flex-1 rounded-t-[2px] transition-all duration-300 ${
+                  isPeak
+                    ? "bg-[#e56a4a]"
+                    : count > 0
+                      ? "bg-primary/40"
+                      : "bg-surface-2"
+                }`}
+                style={{ height: `${pct}%` }}
+              />
+            );
+          })}
+        </div>
+      </Card>
+
+      {/* Avg Speed (TPS) */}
+      <Card className="flex min-w-0 flex-col justify-between gap-2 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-lg text-success">bolt</span>
+            <span className="text-xs font-semibold uppercase tracking-wide text-text-muted">
+              Avg Speed (TPS)
+            </span>
+          </div>
+          {goRouter.active && (
+            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-medium text-success tabular-nums">
+              {fmt(goRouter.activeV1Streams)} live
+            </span>
+          )}
+        </div>
+        <span className="text-xl font-bold text-text-main tabular-nums xl:text-2xl">
+          {avgTps > 0 ? `${avgTps.toFixed(1)} tok/s` : "—"}
+        </span>
+        <span className="text-xs text-text-muted truncate">
+          {goRouter.active
+            ? `${fmt(goRouter.activeV1Streams)} active stream${goRouter.activeV1Streams === 1 ? "" : "s"} · Live edge throughput`
+            : avgTps > 0
+              ? "Avg completion token throughput"
+              : "Waiting for completion samples"}
+        </span>
+      </Card>
+    </div>
+  );
+}
 
 // System Specs Card Component
 function SystemSpecsCard() {
@@ -441,6 +627,9 @@ export default function HomePage() {
     <div className="flex min-w-0 flex-col gap-6">
       {/* Quick Stats */}
       <QuickStatsCards stats={stats} />
+
+      {/* Performance & Traffic Insights */}
+      <PerformanceInsightsRow />
 
       {/* Main Content Grid */}
       <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-3">

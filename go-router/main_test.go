@@ -62,7 +62,7 @@ func TestGoHealthEndpoint(t *testing.T) {
 		t.Fatalf("failed to decode health JSON: %v", err)
 	}
 
-	if !body.OK || body.Phase != 2 {
+	if !body.OK || body.Phase != 3 {
 		t.Fatalf("unexpected ok/phase: %+v", body)
 	}
 	if body.MaxConcurrency != 64 {
@@ -767,7 +767,7 @@ func TestGoHealthPhase2(t *testing.T) {
 
 	edge, comp := startTestEdgeFull(t, mockNode.URL, "secret", 32, 5000)
 
-	// Before snapshot is loaded: snapshotReady=false, phase=2.
+	// Before snapshot is loaded: snapshotReady=false, phase=3.
 	resp1, err := http.Get(edge.URL + "/__go_health")
 	if err != nil {
 		t.Fatalf("GET /__go_health failed: %v", err)
@@ -778,7 +778,7 @@ func TestGoHealthPhase2(t *testing.T) {
 	}
 	_ = resp1.Body.Close()
 
-	if h1.Phase != 2 || h1.SnapshotReady || h1.SnapshotProviders != 0 {
+	if h1.Phase != 3 || h1.SnapshotReady || h1.SnapshotProviders != 0 {
 		t.Fatalf("unexpected pre-snapshot health: %+v", h1)
 	}
 
@@ -820,8 +820,8 @@ func TestGoHealthPhase2(t *testing.T) {
 	}
 	_ = resp2.Body.Close()
 
-	if !h2.OK || h2.Phase != 2 {
-		t.Fatalf("expected ok=true phase=2, got %+v", h2)
+	if !h2.OK || h2.Phase != 3 {
+		t.Fatalf("expected ok=true phase=3, got %+v", h2)
 	}
 	if !h2.SnapshotReady || h2.SnapshotProviders != 2 {
 		t.Fatalf("expected snapshotReady=true providers=2, got %+v", h2)
@@ -1098,6 +1098,256 @@ func TestFastPathUsageTelemetrySSEAndJSON(t *testing.T) {
 	}
 	if ev2.ConnectionID != "conn-42" || ev2.PromptTokens != 50 || ev2.CompletionTokens != 75 {
 		t.Fatalf("expected JSON tokens 50/75 and conn-42, got %+v", ev2)
+	}
+}
+
+func TestFastPathComboFailoverAndMetrics(t *testing.T) {
+	var (
+		model1Hits atomic.Int32
+		model2Hits atomic.Int32
+		nodeHits   atomic.Int32
+	)
+
+	mockProv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model1Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate_limited"}`))
+	}))
+	defer mockProv1.Close()
+
+	mockProv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model2Hits.Add(1)
+		// Sleep >50ms so durationSec > 0.05 and TPS is computed.
+		time.Sleep(65 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"combo-ok","usage":{"prompt_tokens":15,"completion_tokens":40}}`))
+	}))
+	defer mockProv2.Close()
+
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockNode.Close()
+
+	edge, comp := startTestEdgeFull(t, mockNode.URL, "secret", 16, 5000)
+	comp.Snapshots.Store(&Snapshot{
+		GeneratedAt:   time.Now().UnixMilli(),
+		RequireApiKey: false,
+		Providers: map[string]ProviderInfo{
+			"oro": {
+				ID:       "openrouter",
+				BaseURL:  mockProv1.URL,
+				Accounts: []AccountInfo{{ID: "a1", Name: "or1", Token: "t1"}},
+			},
+			"kc": {
+				ID:       "kilocode",
+				BaseURL:  mockProv2.URL,
+				Accounts: []AccountInfo{{ID: "a2", Name: "kc1", Token: "t2"}},
+			},
+		},
+		Combos: map[string]ComboInfo{
+			"Free-Auto": {
+				Name:     "Free-Auto",
+				Models:   []string{"oro/deepseek/deepseek-r1:free", "kc/kilo-auto/free"},
+				Strategy: "fallback",
+			},
+		},
+	})
+
+	resp, err := http.Post(
+		edge.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(`{"model":"free-auto","messages":[{"role":"user","content":"hello combo"}]}`),
+	)
+	if err != nil {
+		t.Fatalf("combo request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from combo failover, got %d (body=%s)", resp.StatusCode, string(body))
+	}
+	if got := resp.Header.Get("X-9R-Edge"); got != "go-fastpath-combo" {
+		t.Fatalf("expected X-9R-Edge=go-fastpath-combo, got %q", got)
+	}
+	if !strings.Contains(string(body), `"combo-ok"`) {
+		t.Fatalf("unexpected response body: %s", string(body))
+	}
+	if model1Hits.Load() != 1 || model2Hits.Load() != 1 || nodeHits.Load() != 0 {
+		t.Fatalf("expected model1=1 model2=1 node=0, got %d/%d/%d", model1Hits.Load(), model2Hits.Load(), nodeHits.Load())
+	}
+
+	healthResp, err := http.Get(edge.URL + "/__go_health")
+	if err != nil {
+		t.Fatalf("GET /__go_health failed: %v", err)
+	}
+	var h healthResponse
+	if err := json.NewDecoder(healthResp.Body).Decode(&h); err != nil {
+		t.Fatalf("decode health failed: %v", err)
+	}
+	_ = healthResp.Body.Close()
+
+	if h.Phase != 3 {
+		t.Fatalf("expected phase=3, got %d", h.Phase)
+	}
+	if h.ComboFastPathHits != 1 || h.FastPathHits != 1 {
+		t.Fatalf("expected comboFastPathHits=1 fastPathHits=1, got %d/%d", h.ComboFastPathHits, h.FastPathHits)
+	}
+	if h.SnapshotCombos != 1 {
+		t.Fatalf("expected snapshotCombos=1, got %d", h.SnapshotCombos)
+	}
+	if h.AvgLatencyMs <= 0 || h.AvgTps <= 0 || h.MetricsSamples != 1 {
+		t.Fatalf("expected non-zero avgLatencyMs/avgTps and metricsSamples=1, got lat=%v tps=%v samples=%d", h.AvgLatencyMs, h.AvgTps, h.MetricsSamples)
+	}
+	if len(h.HourlyUTC) != 24 {
+		t.Fatalf("expected 24 hourlyUtc buckets, got %d", len(h.HourlyUTC))
+	}
+}
+
+func TestFastPathMultiAccountFailover(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		seenTokens  []string
+		nodeHits    atomic.Int32
+	)
+
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		seenTokens = append(seenTokens, auth)
+		mu.Unlock()
+
+		if auth == "Bearer tok-1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"account_1_rate_limited"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok-from-acc2","usage":{"prompt_tokens":5,"completion_tokens":10}}`))
+	}))
+	defer mockUpstream.Close()
+
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockNode.Close()
+
+	edge, comp := startTestEdgeFull(t, mockNode.URL, "secret", 16, 5000)
+	comp.Snapshots.Store(&Snapshot{
+		GeneratedAt:   time.Now().UnixMilli(),
+		RequireApiKey: false,
+		Providers: map[string]ProviderInfo{
+			"oro": {
+				ID:      "openrouter",
+				BaseURL: mockUpstream.URL,
+				Accounts: []AccountInfo{
+					{ID: "a1", Name: "acct1", Token: "tok-1"},
+					{ID: "a2", Name: "acct2", Token: "tok-2"},
+				},
+			},
+		},
+	})
+
+	resp, err := http.Post(
+		edge.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(`{"model":"oro/deepseek/r1:free","messages":[{"role":"user","content":"failover acct"}]}`),
+	)
+	if err != nil {
+		t.Fatalf("multi-account request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after multi-account failover, got %d (body=%s)", resp.StatusCode, string(body))
+	}
+	if got := resp.Header.Get("X-9R-Edge"); got != "go-fastpath" {
+		t.Fatalf("expected X-9R-Edge=go-fastpath, got %q", got)
+	}
+	if !strings.Contains(string(body), `"ok-from-acc2"`) {
+		t.Fatalf("expected response from account #2, got %s", string(body))
+	}
+	if nodeHits.Load() != 0 {
+		t.Fatalf("expected 0 Node hits, got %d", nodeHits.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenTokens) != 2 || seenTokens[0] != "Bearer tok-1" || seenTokens[1] != "Bearer tok-2" {
+		t.Fatalf("expected attempts [Bearer tok-1, Bearer tok-2], got %v", seenTokens)
+	}
+}
+
+func TestFastPathComboRespectsNonOpenAIOrder(t *testing.T) {
+	var (
+		oroHits  atomic.Int32
+		nodeHits atomic.Int32
+	)
+
+	mockOro := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oroHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockOro.Close()
+
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"handledBy":"node-combo-order"}`))
+	}))
+	defer mockNode.Close()
+
+	edge, comp := startTestEdgeFull(t, mockNode.URL, "secret", 16, 5000)
+	comp.Snapshots.Store(&Snapshot{
+		GeneratedAt:   time.Now().UnixMilli(),
+		RequireApiKey: false,
+		Providers: map[string]ProviderInfo{
+			"oro": {
+				ID:       "openrouter",
+				BaseURL:  mockOro.URL,
+				Accounts: []AccountInfo{{ID: "a1", Token: "t1"}},
+			},
+		},
+		Combos: map[string]ComboInfo{
+			"mixed-combo": {
+				Name:     "mixed-combo",
+				Models:   []string{"oc/big-pickle", "oro/deepseek/r1:free"},
+				Strategy: "fallback",
+			},
+		},
+	})
+
+	resp, err := http.Post(
+		edge.URL+"/v1/chat/completions",
+		"application/json",
+		strings.NewReader(`{"model":"mixed-combo","messages":[{"role":"user","content":"respect order"}]}`),
+	)
+	if err != nil {
+		t.Fatalf("mixed combo request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from Node fallback, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-9R-Edge"); got != "go-phase1" {
+		t.Fatalf("expected X-9R-Edge=go-phase1, got %q", got)
+	}
+	if !strings.Contains(string(body), `"node-combo-order"`) {
+		t.Fatalf("expected Node response, got %s", string(body))
+	}
+	if oroHits.Load() != 0 || nodeHits.Load() != 1 {
+		t.Fatalf("expected oroHits=0 nodeHits=1, got %d/%d", oroHits.Load(), nodeHits.Load())
 	}
 }
 

@@ -25,6 +25,14 @@ type Snapshot struct {
 	RequireApiKey bool                    `json:"requireApiKey"`
 	ApiKeys       map[string]ApiKeyInfo   `json:"apiKeys"`
 	Providers     map[string]ProviderInfo `json:"providers"`
+	Combos        map[string]ComboInfo    `json:"combos"`
+}
+
+// ComboInfo describes a model combo eligible for fast-path failover.
+type ComboInfo struct {
+	Name     string   `json:"name"`
+	Models   []string `json:"models"`
+	Strategy string   `json:"strategy"`
 }
 
 // ApiKeyInfo describes an API key entry in the snapshot.
@@ -60,6 +68,7 @@ type AccountInfo struct {
 type SnapshotStats struct {
 	Ready     bool
 	Providers int
+	Combos    int
 	AgeSec    int64
 }
 
@@ -95,7 +104,7 @@ func (c *SnapshotClient) Get() *Snapshot {
 	return c.current.Load()
 }
 
-// Store installs a snapshot (normalizing provider lookup keys to lowercase).
+// Store installs a snapshot (normalizing provider and combo lookup keys to lowercase).
 func (c *SnapshotClient) Store(snap *Snapshot) {
 	if snap == nil {
 		return
@@ -106,6 +115,19 @@ func (c *SnapshotClient) Store(snap *Snapshot) {
 			normalized[strings.ToLower(strings.TrimSpace(k))] = v
 		}
 		snap.Providers = normalized
+	}
+	if len(snap.Combos) > 0 {
+		normalizedCombos := make(map[string]ComboInfo, len(snap.Combos))
+		for k, v := range snap.Combos {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" {
+				key = strings.ToLower(strings.TrimSpace(v.Name))
+			}
+			if key != "" {
+				normalizedCombos[key] = v
+			}
+		}
+		snap.Combos = normalizedCombos
 	}
 	c.current.Store(snap)
 	c.loadedAt.Store(time.Now().Unix())
@@ -141,6 +163,7 @@ func (c *SnapshotClient) SnapshotStats() SnapshotStats {
 	return SnapshotStats{
 		Ready:     true,
 		Providers: len(snap.Providers),
+		Combos:    len(snap.Combos),
 		AgeSec:    ageSec,
 	}
 }

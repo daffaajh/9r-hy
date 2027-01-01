@@ -5,6 +5,7 @@ import {
   getApiKeys,
   getProviderConnections,
   getProxyPools,
+  getCombos,
 } from "@/lib/localDb";
 import { getAdapter } from "@/lib/db/driver.js";
 import registryProviders from "open-sse/providers/registry/index.js";
@@ -66,11 +67,12 @@ export async function GET(request) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const [settings, apiKeyRows, connections, proxyPools, db] = await Promise.all([
+  const [settings, apiKeyRows, connections, proxyPools, comboRows, db] = await Promise.all([
     getSettings(),
     getApiKeys(),
     getProviderConnections(),
     getProxyPools(),
+    getCombos(),
     getAdapter(),
   ]);
 
@@ -161,10 +163,47 @@ export async function GET(request) {
     }
   }
 
+  const comboStrategies =
+    settings?.comboStrategies && typeof settings.comboStrategies === "object"
+      ? settings.comboStrategies
+      : {};
+
+  const combos = {};
+  for (const c of comboRows || []) {
+    if (!c?.name || !Array.isArray(c.models) || c.models.length === 0) continue;
+    const models = c.models
+      .map((entry) => {
+        if (typeof entry === "string") return entry.trim();
+        if (entry && typeof entry === "object" && typeof entry.model === "string") {
+          return entry.model.trim();
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (models.length === 0) continue;
+
+    const origName = String(c.name).trim();
+    if (!origName) continue;
+    const rawStrategy =
+      comboStrategies[c.id] ||
+      comboStrategies[origName] ||
+      c.strategy ||
+      c.kind ||
+      "fallback";
+    const strategy = String(rawStrategy).trim().toLowerCase() || "fallback";
+
+    combos[origName.toLowerCase()] = {
+      name: origName,
+      models,
+      strategy,
+    };
+  }
+
   return NextResponse.json({
     generatedAt: Date.now(),
     requireApiKey: settings?.requireApiKey !== false,
     apiKeys,
     providers,
+    combos,
   });
 }

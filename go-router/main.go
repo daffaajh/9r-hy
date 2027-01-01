@@ -32,21 +32,28 @@ type Config struct {
 }
 
 type healthResponse struct {
-	OK                 bool   `json:"ok"`
-	Phase              int    `json:"phase"`
-	UptimeSec          int64  `json:"uptimeSec"`
-	ActiveV1Streams    int64  `json:"activeV1Streams"`
-	WaitingV1Requests  int64  `json:"waitingV1Requests"`
-	TotalV1Requests    int64  `json:"totalV1Requests"`
-	RejectedV1Requests int64  `json:"rejectedV1Requests"`
-	MaxConcurrency     int    `json:"maxConcurrency"`
-	FastPathHits       int64  `json:"fastPathHits"`
-	FastPathFallbacks  int64  `json:"fastPathFallbacks"`
-	SnapshotReady      bool   `json:"snapshotReady"`
-	SnapshotProviders  int    `json:"snapshotProviders"`
-	SnapshotAgeSec     int64  `json:"snapshotAgeSec"`
-	Upstream           string `json:"upstream"`
-	GoVersion          string `json:"goVersion"`
+	OK                 bool    `json:"ok"`
+	Phase              int     `json:"phase"`
+	UptimeSec          int64   `json:"uptimeSec"`
+	ActiveV1Streams    int64   `json:"activeV1Streams"`
+	WaitingV1Requests  int64   `json:"waitingV1Requests"`
+	TotalV1Requests    int64   `json:"totalV1Requests"`
+	RejectedV1Requests int64   `json:"rejectedV1Requests"`
+	MaxConcurrency     int     `json:"maxConcurrency"`
+	FastPathHits       int64   `json:"fastPathHits"`
+	ComboFastPathHits  int64   `json:"comboFastPathHits"`
+	FastPathFallbacks  int64   `json:"fastPathFallbacks"`
+	AvgLatencyMs       float64 `json:"avgLatencyMs"`
+	AvgTps             float64 `json:"avgTps"`
+	MetricsSamples     int     `json:"metricsSamples"`
+	HourlyUTC          []int64 `json:"hourlyUtc"`
+	PeakHourUTC        int     `json:"peakHourUtc"`
+	SnapshotReady      bool    `json:"snapshotReady"`
+	SnapshotProviders  int     `json:"snapshotProviders"`
+	SnapshotCombos     int     `json:"snapshotCombos"`
+	SnapshotAgeSec     int64   `json:"snapshotAgeSec"`
+	Upstream           string  `json:"upstream"`
+	GoVersion          string  `json:"goVersion"`
 }
 
 // EdgeComponents exposes internal components for lifecycle control and tests.
@@ -126,10 +133,11 @@ func newEdgeComponents(cfg Config, startTime time.Time) (*EdgeComponents, error)
 		if r.URL.Path == "/__go_health" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			stats := gate.Stats()
 			fpStats := fastPath.Stats()
+			metricsSummary := fastPath.Metrics()
 			snapStats := snapshots.SnapshotStats()
 			resp := healthResponse{
 				OK:                 true,
-				Phase:              2,
+				Phase:              3,
 				UptimeSec:          int64(time.Since(startTime).Seconds()),
 				ActiveV1Streams:    stats.Active,
 				WaitingV1Requests:  stats.Waiting,
@@ -137,9 +145,16 @@ func newEdgeComponents(cfg Config, startTime time.Time) (*EdgeComponents, error)
 				RejectedV1Requests: stats.Rejected,
 				MaxConcurrency:     stats.MaxConcurrency,
 				FastPathHits:       fpStats.Hits,
+				ComboFastPathHits:  fpStats.ComboHits,
 				FastPathFallbacks:  fpStats.Fallbacks,
+				AvgLatencyMs:       metricsSummary.AvgLatencyMs,
+				AvgTps:             metricsSummary.AvgTps,
+				MetricsSamples:     metricsSummary.Samples,
+				HourlyUTC:          metricsSummary.HourlyUTC,
+				PeakHourUTC:        metricsSummary.PeakHourUTC,
 				SnapshotReady:      snapStats.Ready,
 				SnapshotProviders:  snapStats.Providers,
+				SnapshotCombos:     snapStats.Combos,
 				SnapshotAgeSec:     snapStats.AgeSec,
 				Upstream:           cfg.UpstreamURL,
 				GoVersion:          runtime.Version(),
@@ -200,7 +215,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[go-router] phase 2 listening on %s -> upstream %s (maxConcurrency=%d, maxWaitMs=%d)",
+		log.Printf("[go-router] phase 3 listening on %s -> upstream %s (maxConcurrency=%d, maxWaitMs=%d)",
 			cfg.ListenAddr, cfg.UpstreamURL, cfg.MaxConcurrency, cfg.MaxWaitMS)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[go-router] server error: %v", err)
