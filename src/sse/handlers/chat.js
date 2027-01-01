@@ -536,11 +536,30 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     } else if (credentials.providerSpecificData?.opencodeBridge === true) {
       // Bridge accounts are per-request fallbacks: never persist a model lock,
-      // but record an in-memory bridge limit on 429 so subsequent requests skip
-      // this limited bridge immediately without wasting latency.
-      if (Number(result.status) === 429 && credentials.providerSpecificData?.bridgeServerId) {
-        const ra = result.response?.headers?.get?.("retry-after") || null;
-        recordBridgeLimit(credentials.providerSpecificData.bridgeServerId, ra || 60);
+      // but record an in-memory bridge cooldown on 429 OR dead/timeout (502/503/504/ENOTFOUND)
+      // so subsequent requests skip dead tunnels/bridges in 0ms instead of hanging 45-60s.
+      const bridgeId = credentials.providerSpecificData?.bridgeServerId;
+      const statusNum = Number(result.status);
+      const bridgeErrLower = String(result.error || "").toLowerCase();
+      if (bridgeId) {
+        if (statusNum === 429) {
+          let ra = result.response?.headers?.get?.("retry-after") || null;
+          if (!ra) {
+            const m = String(result.error || "").match(/"retry_after"\s*:\s*(\d+)/i);
+            if (m) ra = Number(m[1]);
+          }
+          recordBridgeLimit(bridgeId, ra || 60);
+        } else if (
+          bridgeErrLower.includes("enotfound") ||
+          bridgeErrLower.includes("econnrefused") ||
+          bridgeErrLower.includes("dns")
+        ) {
+          // Dead trycloudflare tunnel or offline bridge host -> skip for 15 minutes
+          recordBridgeLimit(bridgeId, 900);
+        } else if (statusNum === 502 || statusNum === 503 || statusNum === 504 || statusNum === 408) {
+          // Hanging/timed-out bridge -> skip for 5 minutes
+          recordBridgeLimit(bridgeId, 300);
+        }
       }
     } else {
       await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs).catch(() => {});
