@@ -89,6 +89,12 @@ func NewFastPathHandler(snapshots *SnapshotClient, upstreamURL, secret string) *
 	}
 }
 
+// DirectTransport exposes the shared direct http.Transport so the keep-alive
+// pre-warmer warms the exact same TLS connection pool used by fast-path requests.
+func (h *FastPathHandler) DirectTransport() *http.Transport {
+	return h.directTransport
+}
+
 func newDirectUpstreamTransport(proxyFunc func(*http.Request) (*url.URL, error)) *http.Transport {
 	return &http.Transport{
 		Proxy: proxyFunc,

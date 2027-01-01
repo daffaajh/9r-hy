@@ -1362,3 +1362,65 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, des
 	}
 	t.Fatalf("timed out waiting for %s", desc)
 }
+
+func TestPrewarmerWarmsActiveHosts(t *testing.T) {
+	var headHits atomic.Int64
+	mockOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			headHits.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockOrigin.Close()
+
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockNode.Close()
+
+	edge, comp := startTestEdgeFull(t, mockNode.URL, "secret", 16, 5000)
+	// Replace prewarmer with enabled instance using the shared DirectTransport.
+	comp.Snapshots.Store(&Snapshot{
+		GeneratedAt:   time.Now().UnixMilli(),
+		RequireApiKey: false,
+		Providers: map[string]ProviderInfo{
+			"oro": {
+				ID:       "openrouter-oauth",
+				BaseURL:  mockOrigin.URL + "/api/v1/chat/completions",
+				Accounts: []AccountInfo{{ID: "a1", Token: "t1"}},
+			},
+			"openrouter": {
+				ID:       "openrouter",
+				BaseURL:  mockOrigin.URL + "/api/v1/chat/completions",
+				Accounts: []AccountInfo{{ID: "a2", Token: "t2"}},
+			},
+		},
+	})
+
+	pw := NewPrewarmer(comp.Snapshots, comp.FastPath.DirectTransport(), true, 30*time.Second)
+	warmed := pw.RunOnce(context.Background())
+	if warmed != 1 {
+		t.Fatalf("expected 1 deduplicated warmed host, got %d", warmed)
+	}
+	if headHits.Load() != 1 {
+		t.Fatalf("expected 1 HEAD probe, got %d", headHits.Load())
+	}
+	stats := pw.Stats()
+	if !stats.Enabled || stats.WarmedHosts != 1 || stats.Cycles != 1 || stats.Errors != 0 {
+		t.Fatalf("unexpected prewarm stats: %+v", stats)
+	}
+
+	// Verify /__go_health exposes prewarm field cleanly.
+	resp, err := http.Get(edge.URL + "/__go_health")
+	if err != nil {
+		t.Fatalf("health request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var h map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		t.Fatalf("decode health failed: %v", err)
+	}
+	if _, ok := h["prewarm"]; !ok {
+		t.Fatalf("expected prewarm section in /__go_health, got %+v", h)
+	}
+}

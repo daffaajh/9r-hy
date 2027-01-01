@@ -24,11 +24,13 @@ const (
 
 // Config holds runtime settings parsed from environment variables.
 type Config struct {
-	ListenAddr     string
-	UpstreamURL    string
-	InternalSecret string
-	MaxConcurrency int
-	MaxWaitMS      int
+	ListenAddr        string
+	UpstreamURL       string
+	InternalSecret    string
+	MaxConcurrency    int
+	MaxWaitMS         int
+	PrewarmEnabled    bool
+	PrewarmIntervalS  int
 }
 
 type healthResponse struct {
@@ -50,10 +52,11 @@ type healthResponse struct {
 	PeakHourUTC        int     `json:"peakHourUtc"`
 	SnapshotReady      bool    `json:"snapshotReady"`
 	SnapshotProviders  int     `json:"snapshotProviders"`
-	SnapshotCombos     int     `json:"snapshotCombos"`
-	SnapshotAgeSec     int64   `json:"snapshotAgeSec"`
-	Upstream           string  `json:"upstream"`
-	GoVersion          string  `json:"goVersion"`
+	SnapshotCombos     int          `json:"snapshotCombos"`
+	SnapshotAgeSec     int64        `json:"snapshotAgeSec"`
+	Prewarm            PrewarmStats `json:"prewarm"`
+	Upstream           string       `json:"upstream"`
+	GoVersion          string       `json:"goVersion"`
 }
 
 // EdgeComponents exposes internal components for lifecycle control and tests.
@@ -62,15 +65,19 @@ type EdgeComponents struct {
 	Gate      *ConcurrencyGate
 	Snapshots *SnapshotClient
 	FastPath  *FastPathHandler
+	Prewarmer *Prewarmer
 }
 
 func loadConfig() Config {
+	prewarmEnv := strings.ToLower(strings.TrimSpace(os.Getenv("GO_PREWARM_ENABLED")))
 	return Config{
-		ListenAddr:     envString("GO_LISTEN_ADDR", defaultListenAddr),
-		UpstreamURL:    envString("GO_UPSTREAM_URL", defaultUpstreamURL),
-		InternalSecret: envString("GO_INTERNAL_SECRET", ""),
-		MaxConcurrency: envInt("GO_MAX_CONCURRENCY", defaultMaxConcurrency),
-		MaxWaitMS:      envInt("GO_MAX_WAIT_MS", defaultMaxWaitMS),
+		ListenAddr:       envString("GO_LISTEN_ADDR", defaultListenAddr),
+		UpstreamURL:      envString("GO_UPSTREAM_URL", defaultUpstreamURL),
+		InternalSecret:   envString("GO_INTERNAL_SECRET", ""),
+		MaxConcurrency:   envInt("GO_MAX_CONCURRENCY", defaultMaxConcurrency),
+		MaxWaitMS:        envInt("GO_MAX_WAIT_MS", defaultMaxWaitMS),
+		PrewarmEnabled:   prewarmEnv != "false" && prewarmEnv != "0",
+		PrewarmIntervalS: envInt("GO_PREWARM_INTERVAL_SEC", defaultPrewarmIntervalSec),
 	}
 }
 
@@ -109,6 +116,8 @@ func newEdgeComponents(cfg Config, startTime time.Time) (*EdgeComponents, error)
 
 	snapshots := NewSnapshotClient(cfg.UpstreamURL, cfg.InternalSecret)
 	fastPath := NewFastPathHandler(snapshots, cfg.UpstreamURL, cfg.InternalSecret)
+	prewarmInterval := time.Duration(cfg.PrewarmIntervalS) * time.Second
+	prewarmer := NewPrewarmer(snapshots, fastPath.DirectTransport(), cfg.PrewarmEnabled, prewarmInterval)
 	gate := NewConcurrencyGate(cfg.MaxConcurrency, time.Duration(cfg.MaxWaitMS)*time.Millisecond)
 
 	v1Handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +165,7 @@ func newEdgeComponents(cfg Config, startTime time.Time) (*EdgeComponents, error)
 				SnapshotProviders:  snapStats.Providers,
 				SnapshotCombos:     snapStats.Combos,
 				SnapshotAgeSec:     snapStats.AgeSec,
+				Prewarm:            prewarmer.Stats(),
 				Upstream:           cfg.UpstreamURL,
 				GoVersion:          runtime.Version(),
 			}
@@ -181,6 +191,7 @@ func newEdgeComponents(cfg Config, startTime time.Time) (*EdgeComponents, error)
 		Gate:      gate,
 		Snapshots: snapshots,
 		FastPath:  fastPath,
+		Prewarmer: prewarmer,
 	}, nil
 }
 
@@ -206,6 +217,7 @@ func main() {
 
 	comp.Snapshots.Start(ctx)
 	comp.FastPath.StartUsageBatcher(ctx)
+	comp.Prewarmer.Start(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
