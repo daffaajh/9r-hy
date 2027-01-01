@@ -9,9 +9,10 @@ import { isStrictProxyFailure, healDeadProxyForConnection } from "@/lib/network/
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy.js";
 import { getKiroUsage } from "open-sse/services/usage/kiro.js";
 import { guardKiroZeroCredit } from "@/lib/network/kiroCreditGuard.js";
+import { isRefreshBackedOff } from "@/sse/services/tokenRefresh.js";
 
-const BOOT_CHECK_DELAY_MS = 90 * 1000; // 90s after server startup so boot stays fast & responsive
-const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+const BOOT_CHECK_DELAY_MS = 5 * 60 * 1000; // 5 min after server startup so boot & live requests stay fast
+const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours (prevents 1-vCPU storm on 80+ accounts)
 
 // Only unambiguous, permanently dead auth/account errors should auto-disable a connection.
 // Never include generic 403/401/expired/rejected because proxy/WAF blocks and normal token refreshes
@@ -218,7 +219,7 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 1 
         }
       }
 
-      const activeConns = allConns.filter((c) => c.isActive !== false);
+      const activeConns = allConns.filter((c) => c.isActive !== false && !isRefreshBackedOff(c.id));
 
       let checked = 0;
       let healthy = 0;
@@ -326,8 +327,8 @@ export async function runConnectionAutoCheck({ provider = null, concurrency = 1 
           } else {
             skippedTransient += 1;
           }
-          // Gentle pacing between connections so 1-vCPU hosts never lag during background checks
-          await new Promise((r) => setTimeout(r, 600));
+          // Gentle pacing between connections so 1-vCPU hosts stay responsive for live chat requests
+          await new Promise((r) => setTimeout(r, 1500));
         }
       };
 

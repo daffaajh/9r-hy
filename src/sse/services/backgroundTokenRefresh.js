@@ -8,8 +8,9 @@ import { isRefreshBackedOff } from "./tokenRefresh.js";
 
 /** Refresh when expiry is within 30 minutes (or the provider on-request lead, whichever larger). */
 export const BACKGROUND_REFRESH_LEAD_MS = 30 * 60 * 1000;
-const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
-const INITIAL_DELAY_MS = 10 * 1000;
+const DEFAULT_INTERVAL_MS = 15 * 60 * 1000;
+const INITIAL_DELAY_MS = 45 * 1000;
+const STALE_EXPIRED_CUTOFF_MS = 48 * 60 * 60 * 1000; // Skip accounts already expired >48h ago (likely revoked)
 const SENSITIVE_PROVIDERS = new Set(["antigravity", "gemini-cli", "kiro", "nous"]);
 
 let started = false;
@@ -56,10 +57,13 @@ export function selectConnectionsNeedingRefresh(connections, nowMs = Date.now())
     const authType = String(conn.authType || "").toLowerCase().replace(/_/g, "");
     if (authType !== "oauth") continue;
     if (!conn.refreshToken) continue;
+    if (["unavailable", "error", "expired"].includes(conn.testStatus)) continue;
     if (isRefreshBackedOff(conn.id)) continue;
 
     const expiresAtMs = getCredentialExpiryMs(conn);
     if (expiresAtMs === null) continue;
+    // Skip long-expired dead accounts (>48h past expiry) so they don't spam AWS/OAuth on every restart
+    if (nowMs - expiresAtMs > STALE_EXPIRED_CUTOFF_MS) continue;
 
     const providerLead = getRefreshLeadMs(conn.provider);
     const leadMs = Math.max(
@@ -108,12 +112,14 @@ export async function runBackgroundTokenRefreshTick(deps = {}) {
     for (let i = 0; i < due.length; i++) {
       const conn = due[i];
       try {
-        await refresh(conn);
-        log.info("BG_TOKEN_REFRESH", "Connection refresh finished", {
-          id: conn.id,
-          email: conn.email || conn.name || conn.id,
-          provider: conn.provider,
-        });
+        const refreshed = await refresh(conn);
+        if (refreshed && !isRefreshBackedOff(conn.id)) {
+          log.info("BG_TOKEN_REFRESH", "Connection refresh finished", {
+            id: conn.id,
+            email: conn.email || conn.name || conn.id,
+            provider: conn.provider,
+          });
+        }
       } catch (err) {
         log.warn("BG_TOKEN_REFRESH", "Connection refresh failed (swallowed)", {
           id: conn?.id,

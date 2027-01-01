@@ -1,4 +1,6 @@
 // Re-export from open-sse with local logger
+import fs from "node:fs";
+import path from "node:path";
 import * as log from "../utils/logger.js";
 import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
 import { resolveConnectionProxyConfig } from "../../lib/network/connectionProxy.js";
@@ -33,29 +35,83 @@ import {
 export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
 // 24-hour backoff for connections whose OAuth refresh permanently failed (e.g. 400 access_denied / invalid_grant).
-// Prevents every incoming request and 5-min background tick from retrying dead accounts and causing timeouts.
+// Persisted to DATA_DIR so server restarts never re-spam dead Kiro/OAuth accounts and starve live requests.
 const FAILED_REFRESH_BACKOFF_MS = 24 * 60 * 60 * 1000;
 const FAILED_REFRESH_KEY = Symbol.for("9router.failedTokenRefreshMap");
+const FAILED_REFRESH_LOADED_KEY = Symbol.for("9router.failedTokenRefreshLoaded");
+const FAILED_REFRESH_SAVE_TIMER_KEY = Symbol.for("9router.failedTokenRefreshSaveTimer");
+
+function getBackoffFilePath() {
+  try {
+    const dataDir = process.env.DATA_DIR
+      ? path.resolve(process.env.DATA_DIR)
+      : path.join(process.cwd(), "data");
+    return path.join(dataDir, "failed-refresh-backoff.json");
+  } catch {
+    return null;
+  }
+}
+
+function scheduleBackoffSave(store) {
+  if (globalThis[FAILED_REFRESH_SAVE_TIMER_KEY]) return;
+  const timer = setTimeout(() => {
+    globalThis[FAILED_REFRESH_SAVE_TIMER_KEY] = null;
+    const file = getBackoffFilePath();
+    if (!file) return;
+    try {
+      const now = Date.now();
+      const obj = {};
+      for (const [k, v] of store.entries()) {
+        if (v && v.until > now) obj[k] = v;
+      }
+      const dir = path.dirname(file);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.promises.writeFile(file, JSON.stringify(obj)).catch(() => {});
+    } catch {}
+  }, 1500);
+  if (timer.unref) timer.unref();
+  globalThis[FAILED_REFRESH_SAVE_TIMER_KEY] = timer;
+}
 
 function failedRefreshStore() {
   if (!globalThis[FAILED_REFRESH_KEY]) globalThis[FAILED_REFRESH_KEY] = new Map();
-  return globalThis[FAILED_REFRESH_KEY];
+  const store = globalThis[FAILED_REFRESH_KEY];
+  if (!globalThis[FAILED_REFRESH_LOADED_KEY]) {
+    globalThis[FAILED_REFRESH_LOADED_KEY] = true;
+    try {
+      const file = getBackoffFilePath();
+      if (file && fs.existsSync(file)) {
+        const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+        const now = Date.now();
+        for (const [k, v] of Object.entries(raw || {})) {
+          if (v && typeof v.until === "number" && v.until > now) {
+            store.set(k, v);
+          }
+        }
+      }
+    } catch {}
+  }
+  return store;
 }
 
 export function markRefreshBackedOff(connectionId, reason = "refresh_failed", ttlMs = FAILED_REFRESH_BACKOFF_MS) {
   if (!connectionId) return;
-  failedRefreshStore().set(String(connectionId), {
+  const store = failedRefreshStore();
+  store.set(String(connectionId), {
     until: Date.now() + ttlMs,
     reason: String(reason || "refresh_failed").slice(0, 120),
   });
+  scheduleBackoffSave(store);
 }
 
 export function isRefreshBackedOff(connectionId) {
   if (!connectionId) return false;
-  const entry = failedRefreshStore().get(String(connectionId));
+  const store = failedRefreshStore();
+  const entry = store.get(String(connectionId));
   if (!entry) return false;
   if (entry.until <= Date.now()) {
-    failedRefreshStore().delete(String(connectionId));
+    store.delete(String(connectionId));
+    scheduleBackoffSave(store);
     return false;
   }
   return true;
@@ -63,7 +119,10 @@ export function isRefreshBackedOff(connectionId) {
 
 export function clearRefreshBackoff(connectionId) {
   if (!connectionId) return;
-  failedRefreshStore().delete(String(connectionId));
+  const store = failedRefreshStore();
+  if (store.delete(String(connectionId))) {
+    scheduleBackoffSave(store);
+  }
 }
 
 // ─── Re-exports wrapped with local logger ─────────────────────────────────────
